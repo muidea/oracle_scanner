@@ -15,6 +15,11 @@ bool ODBCFilterPushdown::TryCreateExpression(const string &column_name, vector<u
 			return false;
 		}
 		if (new_filter.empty()) {
+			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
+				out.clear();
+				return false;
+			}
 			continue;
 		}
 		filter_entries.push_back(std::move(new_filter));

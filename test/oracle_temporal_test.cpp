@@ -4,7 +4,9 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/dynamic_filter.hpp"
 #include "duckdb/planner/filter/in_filter.hpp"
+#include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "odbc_parameter.hpp"
@@ -125,6 +127,50 @@ int main() {
 		        "pushable BC filter pushed");
 		Require(res.unpushed_filter_columns.size() == 1 && res.unpushed_filter_columns[0] == 1,
 		        "unpushable infinity filter recorded for local eval");
+	}
+	{
+		vector<column_t> col_ids {0};
+		vector<string> names {"C_TS"};
+
+		// 5b. CONJUNCTION_AND([Constant, Optional(OR([IsNull, Dynamic]))]) emits Constant only
+		{
+			TableFilterSet fs;
+			auto or_f = make_uniq<ConjunctionOrFilter>();
+			or_f->child_filters.push_back(make_uniq<IsNullFilter>());
+			or_f->child_filters.push_back(make_uniq<DynamicFilter>());
+			auto and_f = make_uniq<ConjunctionAndFilter>();
+			and_f->child_filters.push_back(make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, ts_1bc));
+			and_f->child_filters.push_back(make_uniq<OptionalFilter>(std::move(or_f)));
+			fs.filters[0] = std::move(and_f);
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause ==
+			            "(\"C_TS\" = TO_TIMESTAMP('-0001-01-01 00:00:00.123456', 'SYYYY-MM-DD HH24:MI:SS.FF6'))",
+			        "AND with Optional(OR(IS NULL, Dynamic)) must push mandatory constant only");
+			Require(res.unpushed_filter_columns.empty(), "optional DESC TopN hint must not mark column unpushed");
+		}
+		// 5c. Standalone Optional(OR([IsNull, Dynamic])) -> empty where_clause & empty unpushed_filter_columns
+		{
+			TableFilterSet fs;
+			auto or_f = make_uniq<ConjunctionOrFilter>();
+			or_f->child_filters.push_back(make_uniq<IsNullFilter>());
+			or_f->child_filters.push_back(make_uniq<DynamicFilter>());
+			fs.filters[0] = make_uniq<OptionalFilter>(std::move(or_f));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.empty(),
+			        "standalone Optional(OR(IS NULL, Dynamic)) must be safely omitted");
+		}
+		// 5d. Bare CONJUNCTION_OR([IsNull, Dynamic]) -> unpushed fallback (never IS NULL alone)
+		{
+			TableFilterSet fs;
+			auto or_f = make_uniq<ConjunctionOrFilter>();
+			or_f->child_filters.push_back(make_uniq<IsNullFilter>());
+			or_f->child_filters.push_back(make_uniq<DynamicFilter>());
+			fs.filters[0] = std::move(or_f);
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.size() == 1 &&
+			            res.unpushed_filter_columns[0] == 0,
+			        "bare OR(IS NULL, Dynamic) must fall back cleanly instead of emitting partial IS NULL");
+		}
 	}
 
 	// 6. ODBCParameter contracts (BC SYYYY + TIMESTAMP_TZ DecimalDigits=6 + guards)

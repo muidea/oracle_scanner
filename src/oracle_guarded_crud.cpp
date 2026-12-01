@@ -688,6 +688,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	const bool has_external_col = sys_has_column("DBA_TABLES", "EXTERNAL");
 	const bool has_identity_col = sys_has_column("DBA_TAB_COLS", "IDENTITY_COLUMN");
 	const bool has_default_on_null = sys_has_column("DBA_TAB_COLS", "DEFAULT_ON_NULL");
+	const bool has_user_generated = sys_has_column("DBA_TAB_COLS", "USER_GENERATED");
 	const bool has_search_condition_vc = sys_has_column("DBA_CONSTRAINTS", "SEARCH_CONDITION_VC");
 	stage = "source_locks";
 	string lock_query = "SELECT TO_CHAR(COUNT(*)) FROM V$LOCKED_OBJECT WHERE OBJECT_ID=" + objects[0][0] +
@@ -741,10 +742,18 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	    "FROM DBA_TAB_COLS WHERE " +
 	    filter + " AND HIDDEN_COLUMN='NO' AND VIRTUAL_COLUMN='NO'";
 	if (has_default_on_null)
-		col_query += " AND DEFAULT_ON_NULL='NO'";
+		col_query += " AND COALESCE(DEFAULT_ON_NULL,'NO')='NO'";
 	col_query += " ORDER BY COLUMN_ID";
 	auto cols = s.RowsAllowNull(col_query);
-	auto count = s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_TAB_COLS WHERE " + filter);
+	string count_filter = filter;
+	if (has_user_generated) {
+		// Oracle 12c+ creates internal hidden metadata columns (SYS_NC...$) for
+		// metadata-only nullable defaults; exclude those while still rejecting user
+		// hidden/invisible, virtual, unused, and default-on-null columns.
+		count_filter += " AND NOT (USER_GENERATED='NO' AND HIDDEN_COLUMN='YES' AND VIRTUAL_COLUMN='NO' AND "
+		                "COLUMN_ID IS NULL AND COLUMN_NAME LIKE 'SYS!_NC%$' ESCAPE '!')";
+	}
+	auto count = s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_TAB_COLS WHERE " + count_filter);
 	if (cols.empty() || cols.size() > 1024 || count != std::to_string(cols.size()))
 		Reject();
 	bool any_identity = false;

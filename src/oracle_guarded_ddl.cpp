@@ -1196,7 +1196,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			RejectDDL("0A000", "source_identity", "Oracle session has an active transaction");
 		}
 		auto facts = QueryOracleFacts(s, connection->GetConn(), i.schema);
-		if (facts.service_name != i.database) {
+		if (!StringUtil::CIEquals(facts.service_name, i.database)) {
 			RejectDDL("0A000", "source_identity", "Oracle service identity mismatch");
 		}
 		if (facts.schema_id.empty()) {

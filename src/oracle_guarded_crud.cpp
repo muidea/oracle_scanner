@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace duckdb {
@@ -745,7 +746,21 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		col_query += " AND COALESCE(DEFAULT_ON_NULL,'NO')='NO'";
 	col_query += " ORDER BY COLUMN_ID";
 	auto cols = s.RowsAllowNull(col_query);
-	string count_filter = filter;
+	// Capture Oracle-generated hidden virtual SYS_NC...$ columns separately so we can
+	// verify every single one belongs to a pure-column DESC B-tree index in source_indexes
+	// while still rejecting user virtual/hidden/unused/default-on-null columns.
+	const string sys_virtual_cond = (has_user_generated ? string("USER_GENERATED='NO' AND ") : string()) +
+	                                "HIDDEN_COLUMN='YES' AND VIRTUAL_COLUMN='YES' AND COLUMN_ID IS NULL AND "
+	                                "COLUMN_NAME LIKE 'SYS!_NC%$' ESCAPE '!'";
+	auto hidden_virtual_rows =
+	    s.Rows("SELECT COLUMN_NAME FROM DBA_TAB_COLS WHERE " + filter + " AND " + sys_virtual_cond);
+	std::unordered_set<string> hidden_virtual_sys_cols;
+	for (const auto &hv : hidden_virtual_rows) {
+		hidden_virtual_sys_cols.insert(hv[0]);
+	}
+	if (hidden_virtual_sys_cols.size() > 1024)
+		Reject();
+	string count_filter = filter + " AND NOT (" + sys_virtual_cond + ")";
 	if (has_user_generated) {
 		// Oracle 12c+ creates internal hidden metadata columns (SYS_NC...$) for
 		// metadata-only nullable defaults; exclude those while still rejecting user
@@ -829,15 +844,24 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			Reject();
 	}
 	stage = "source_indexes";
-	auto indexes = s.Rows("SELECT INDEX_NAME,INDEX_TYPE,UNIQUENESS,STATUS,PARTITIONED,TEMPORARY,VISIBILITY FROM "
-	                      "DBA_INDEXES WHERE TABLE_OWNER=" +
-	                      owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME");
+	auto indexes = s.Rows(
+	    "SELECT INDEX_NAME,INDEX_TYPE,UNIQUENESS,STATUS,PARTITIONED,TEMPORARY,VISIBILITY,COALESCE(FUNCIDX_STATUS,'-') "
+	    "FROM DBA_INDEXES WHERE TABLE_OWNER=" +
+	    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME");
+	auto keys = s.Rows(
+	    "SELECT INDEX_NAME,COLUMN_NAME,TO_CHAR(COLUMN_POSITION),DESCEND FROM DBA_IND_COLUMNS WHERE TABLE_OWNER=" +
+	    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME,COLUMN_POSITION");
 	std::unordered_set<string> lob_indexes;
+	std::unordered_set<string> pure_desc_indexes;
+	std::unordered_set<string> desc_sys_cols;
+	vector<vector<string>> expr_rows;
 	bool need_lob_lookup = false;
+	bool need_expr_lookup = !hidden_virtual_sys_cols.empty();
 	for (auto &i : indexes) {
 		if (i[1] == "LOB") {
 			need_lob_lookup = true;
-			break;
+		} else if (i[1] == "FUNCTION-BASED NORMAL") {
+			need_expr_lookup = true;
 		}
 	}
 	if (need_lob_lookup) {
@@ -845,14 +869,74 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		for (auto &l : lobs)
 			lob_indexes.insert(l[0]);
 	}
+	if (need_expr_lookup) {
+		std::unordered_set<string> real_col_names;
+		std::unordered_set<string> real_col_quoted;
+		for (const auto &c : cols) {
+			real_col_names.insert(c[0]);
+			real_col_quoted.insert(Identifier(c[0]));
+		}
+		expr_rows = s.RowsAllowNull(
+		    "SELECT INDEX_NAME,TO_CHAR(COLUMN_POSITION),COLUMN_EXPRESSION FROM DBA_IND_EXPRESSIONS WHERE TABLE_OWNER=" +
+		    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME,COLUMN_POSITION");
+		std::unordered_map<string, string> expr_by_key;
+		std::unordered_map<string, idx_t> expr_count_by_index;
+		for (const auto &er : expr_rows) {
+			string expr = er[2];
+			StringUtil::Trim(expr);
+			if (expr.empty())
+				Reject();
+			const string ek = er[0] + "\x1f" + er[1];
+			if (expr_by_key.count(ek) > 0)
+				Reject();
+			expr_by_key[ek] = expr;
+			expr_count_by_index[er[0]]++;
+		}
+		for (auto &i : indexes) {
+			if (i[1] != "FUNCTION-BASED NORMAL" || i[7] != "ENABLED")
+				continue;
+			idx_t total_exprs = expr_count_by_index[i[0]];
+			if (total_exprs == 0)
+				continue;
+			idx_t matched_desc_exprs = 0;
+			idx_t total_keys = 0;
+			bool ok_desc_index = true;
+			for (const auto &k : keys) {
+				if (k[0] != i[0])
+					continue;
+				total_keys++;
+				const string ek = k[0] + "\x1f" + k[2];
+				auto it = expr_by_key.find(ek);
+				if (it == expr_by_key.end()) {
+					if (real_col_names.count(k[1]) == 0) {
+						ok_desc_index = false;
+						break;
+					}
+				} else {
+					if (k[3] != "DESC" || !StringUtil::StartsWith(k[1], "SYS_NC") || !StringUtil::EndsWith(k[1], "$") ||
+					    real_col_quoted.count(it->second) == 0) {
+						ok_desc_index = false;
+						break;
+					}
+					desc_sys_cols.insert(k[1]);
+					matched_desc_exprs++;
+				}
+			}
+			if (ok_desc_index && total_keys > 0 && matched_desc_exprs == total_exprs) {
+				pure_desc_indexes.insert(i[0]);
+			}
+		}
+	}
+	for (const auto &hv : hidden_virtual_sys_cols) {
+		if (desc_sys_cols.count(hv) == 0)
+			Reject();
+	}
 	for (auto &i : indexes) {
-		const bool ok_type = i[1] == "NORMAL" || (i[1] == "LOB" && lob_indexes.count(i[0]) > 0);
+		const bool ok_type = i[1] == "NORMAL" || (i[1] == "LOB" && lob_indexes.count(i[0]) > 0) ||
+		                     (i[1] == "FUNCTION-BASED NORMAL" && pure_desc_indexes.count(i[0]) > 0);
 		if (!ok_type || i[3] != "VALID" || i[4] != "NO" || i[5] != "N" || i[6] != "VISIBLE")
 			Reject();
 	}
-	auto keys = s.Rows(
-	    "SELECT INDEX_NAME,COLUMN_NAME,TO_CHAR(COLUMN_POSITION),DESCEND FROM DBA_IND_COLUMNS WHERE TABLE_OWNER=" +
-	    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME,COLUMN_POSITION");
 	auto conscols =
 	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,COALESCE(TO_CHAR(POSITION),'0') FROM DBA_CONS_COLUMNS WHERE " +
 	           filter + " ORDER BY CONSTRAINT_NAME,POSITION");
@@ -873,7 +957,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	auto identity = s.Rows(string("SELECT SYS_CONTEXT('USERENV','DB_UNIQUE_NAME'),SYS_CONTEXT('USERENV','SERVICE_NAME'),") +
 	                       (has_con_id ? "SYS_CONTEXT('USERENV','CON_ID')" : "'0'") + " FROM DUAL");
 	auto revision = JSONRows(identity) + JSONRows(objects) + JSONRows(cols) + JSONRows(constraints) +
-	                JSONRows(indexes) + JSONRows(keys) + JSONRows(conscols) + JSONRows(identity_cols);
+	                JSONRows(indexes) + JSONRows(keys) + JSONRows(expr_rows) + JSONRows(conscols) +
+	                JSONRows(identity_cols);
 	string out = "{\"database\":" + JSON(identity[0][1]) + ",\"schema\":" + JSON(d.schema) +
 	             ",\"table\":" + JSON(d.table) + ",\"object_id\":" + JSON(objects[0][0]) +
 	             ",\"revision\":" + JSON(revision) + ",\"columns\":[";
@@ -899,6 +984,9 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		else if (c[9] == "-" && type.size() == 27 && StringUtil::StartsWith(type, "TIMESTAMP(") && type[10] >= '0' &&
 		         type[10] <= '6' && type.substr(11) == ") WITH TIME ZONE")
 			type = "TIMESTAMP WITH TIME ZONE";
+		else if (c[9] == "-" && type.size() == 33 && StringUtil::StartsWith(type, "TIMESTAMP(") && type[10] >= '0' &&
+		         type[10] <= '6' && type.substr(11) == ") WITH LOCAL TIME ZONE")
+			type = "TIMESTAMP WITH LOCAL TIME ZONE";
 		out += "{\"name\":" + JSON(c[0]) + ",\"data_type\":" + JSON(type) +
 		       ",\"nullable\":" + (c[2] == "Y" ? "true" : "false") + ",\"precision\":" + c[4] + ",\"scale\":" + c[5];
 		const bool is_identity = (c[11] == "YES");

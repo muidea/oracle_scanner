@@ -795,7 +795,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	string charset, ncharset;
 	for (auto &c : cols) {
 		if (c[9] != "-" || (c[1] != "VARCHAR2" && c[1] != "CHAR" && c[1] != "NVARCHAR2" && c[1] != "NCHAR" &&
-		                    c[1] != "CLOB"))
+		                    c[1] != "CLOB" && c[1] != "NCLOB"))
 			continue;
 		stage = "source_charset";
 		// Keep the existing lossless source/client charset contract for guarded
@@ -1019,6 +1019,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			       ",\"charset\":" + JSON(ncharset);
 		} else if (type == "CLOB") {
 			out += ",\"charset\":" + JSON(charset);
+		} else if (type == "NCLOB") {
+			out += ",\"charset\":" + JSON(ncharset);
 		} else if (type == "RAW") {
 			if (!valid_int(c[6]))
 				Reject();
@@ -1104,6 +1106,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		s.Exec("ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT='SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'");
 		s.Exec("ALTER SESSION SET NLS_TIMESTAMP_FORMAT='SYYYY-MM-DD HH24:MI:SS.FF6'");
 		s.Exec("ALTER SESSION SET NLS_DATE_FORMAT='SYYYY-MM-DD HH24:MI:SS'");
+		s.Exec("ALTER SESSION SET NLS_COMP='BINARY'");
+		s.Exec("ALTER SESSION SET NLS_SORT='BINARY'");
 		stage = "source_lock";
 		s.Exec("LOCK TABLE " + Identifier(d.schema) + "." + Identifier(d.table) + " IN EXCLUSIVE MODE WAIT 5");
 

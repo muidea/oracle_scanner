@@ -154,6 +154,39 @@ static bool IsSignedInt64Literal(const string &s) {
 	}
 }
 
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
 static string ValidSQLState(const string &candidate, const string &fallback) {
 	if (candidate.size() == 5) {
 		bool ok = true;
@@ -230,7 +263,11 @@ static string MapOracleSQLState(SQLINTEGER native, const char *odbc_state) {
 	case 1440:
 	case 1441:
 	case 2327:
+	case 2329:
+	case 2436:
 		return "0A000";
+	case 1450:
+		return "54000";
 	case 1013:
 		return "57014";
 	case 16000:
@@ -249,13 +286,16 @@ static bool IsOracleConfirmedNotExecuted(SQLINTEGER native) {
 	switch (native) {
 	case 54:
 	case 30006:
+	case 932:
 	case 942:
 	case 955:
 	case 904:
 	case 1430:
 	case 1418:
 	case 1442:
+	case 1450:
 	case 1451:
+	case 1465:
 	case 2260:
 	case 2261:
 	case 2264:
@@ -266,6 +306,8 @@ static bool IsOracleConfirmedNotExecuted(SQLINTEGER native) {
 	case 1441:
 	case 1758:
 	case 2429:
+	case 2436:
+	case 2438:
 	case 2443:
 	case 2449:
 	case 2266:
@@ -282,6 +324,7 @@ static bool IsOracleConfirmedNotExecuted(SQLINTEGER native) {
 	case 1031:
 	case 972:
 	case 2327:
+	case 2329:
 	case 16000:
 		return true;
 	default:
@@ -839,6 +882,12 @@ static string FormatOracleDefault(const string &kind, const string &value) {
 		}
 		return value;
 	}
+	if (kind == "decimal") {
+		if (!IsCanonicalDecimalLiteral(value)) {
+			RejectDDL("0A000", "source_definition", "invalid decimal default");
+		}
+		return value;
+	}
 	if (kind == "string") {
 		if (value.empty()) {
 			RejectDDL("0A000", "source_definition", "Oracle cannot store empty-string default distinctly");
@@ -1050,6 +1099,12 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 			}
 			return val;
 		}
+		if (vk == "decimal") {
+			if (!IsCanonicalDecimalLiteral(val)) {
+				RejectLocal();
+			}
+			return val;
+		}
 		if (vk == "string") {
 			if (val.empty() || val.size() > 4096 || val.find('\0') != string::npos) {
 				RejectLocal();
@@ -1063,7 +1118,7 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
 			RejectLocal();
 		}
-		if (nd.value_kind == "integer") {
+		if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
 			if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=") {
 				RejectLocal();
 			}
@@ -1078,8 +1133,9 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	}
 	if (nd.kind == "in") {
 		leaves++;
-		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() || nd.values.empty() ||
-		    nd.values.size() > 32) {
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+		    nd.values.empty() || nd.values.size() > 32) {
 			RejectLocal();
 		}
 		vector<string> vals;
@@ -1092,11 +1148,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	if (nd.kind == "between") {
 		leaves++;
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
-		    nd.value_kind != "integer" || nd.values.size() != 2) {
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2) {
 			RejectLocal();
 		}
-		return Identifier(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
-		       fmt_val("integer", nd.values[1]);
+		return Identifier(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+		       fmt_val(nd.value_kind, nd.values[1]);
 	}
 	if (nd.kind == "and" || nd.kind == "or") {
 		if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
@@ -1333,6 +1389,10 @@ static OracleDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 			}
 		} else if (def.default_kind == "integer") {
 			if (!IsSignedInt64Literal(def.default_value)) {
+				RejectLocal();
+			}
+		} else if (def.default_kind == "decimal") {
+			if (!IsCanonicalDecimalLiteral(def.default_value)) {
 				RejectLocal();
 			}
 		} else if (def.default_kind == "boolean") {

@@ -91,6 +91,11 @@ private:
 	vector<unique_ptr<DataChunk>> cached_chunks;
 	idx_t current_chunk_idx = 0;
 
+	// Reused scratch buffer across rows in ReadUnboundData; tracks the dirty prefix
+	// so each cell only clears bytes written by the previous SQLGetData call.
+	vector<char> unbound_read_buffer;
+	size_t unbound_read_dirty = 0;
+
 	bool FetchNext();
 	void HandleTruncatedData();
 	void WriteToChunk(DataChunk &chunk, idx_t row);

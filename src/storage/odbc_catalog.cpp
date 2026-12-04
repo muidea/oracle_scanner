@@ -42,7 +42,7 @@ ODBCCatalog::ODBCCatalog(AttachedDatabase &db_p, string connection_string_p, str
 	// try to connect
 	ODBCTypeConfig type_config; // 使用默认构造函数
 	auto connection = ODBCConnection::Open(type_config, connection_string);
-	// 连接创建成功，但这里不需要存储它，因为每个事务会创建自己的连接
+	connection_pool.SeedConnection(std::move(connection));
 }
 
 ODBCCatalog::~ODBCCatalog() = default;
@@ -516,7 +516,26 @@ DatabaseSize ODBCCatalog::GetDatabaseSize(ClientContext &context) {
 }
 
 void ODBCCatalog::ClearCache() {
+	{
+		lock_guard<mutex> l(relational_capabilities_lock);
+		relational_capabilities_cached = false;
+	}
 	schemas.ClearEntries();
+}
+
+bool ODBCCatalog::TryGetCachedRelationalCapabilities(OracleRelationalCapabilities &out) {
+	lock_guard<mutex> l(relational_capabilities_lock);
+	if (!relational_capabilities_cached) {
+		return false;
+	}
+	out = cached_relational_capabilities;
+	return true;
+}
+
+void ODBCCatalog::CacheRelationalCapabilities(const OracleRelationalCapabilities &caps) {
+	lock_guard<mutex> l(relational_capabilities_lock);
+	cached_relational_capabilities = caps;
+	relational_capabilities_cached = true;
 }
 
 PhysicalOperator &ODBCCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,

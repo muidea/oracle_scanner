@@ -420,13 +420,6 @@ ODBCQueryFunction::ODBCQueryFunction()
 //===--------------------------------------------------------------------===//
 static constexpr uint32_t ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS = 60;
 
-struct OracleRelationalCapabilities {
-	bool search_condition_vc;
-	bool identity_columns;
-	bool index_expressions;
-	bool virtual_columns;
-};
-
 static string OracleMetadataLiteral(const string &value) {
 	return "'" + StringUtil::Replace(value, "'", "''") + "'";
 }
@@ -531,18 +524,18 @@ static string OracleRelationalMetadataSQL(const string &category, const string &
 		       "rcc.column_name,'') AS referenced_column,NVL(c.delete_rule,'') AS delete_rule,c.status AS "
 		       "constraint_status,c.validated AS validated,c.deferrable AS deferrable,c.deferred AS deferred," +
 		       check_expression +
-		       " AS check_definition,c.generated AS generated_name,NVL((SELECT CASE WHEN COUNT(*)=1 THEN MIN(bi.owner) "
-		       "END "
+		       " AS check_definition,c.generated AS generated_name,CASE WHEN c.index_name IS NOT NULL THEN NVL((SELECT "
+		       "CASE WHEN COUNT(*)=1 THEN MIN(bi.owner) END "
 		       "FROM all_indexes bi WHERE bi.table_owner=c.owner AND bi.table_name=c.table_name "
-		       "AND bi.index_name=c.index_name AND (c.index_owner IS NULL OR bi.owner=c.index_owner)), '') AS "
-		       "index_owner,NVL(c."
+		       "AND bi.index_name=c.index_name AND (c.index_owner IS NULL OR bi.owner=c.index_owner)), '') ELSE '' END "
+		       "AS index_owner,NVL(c."
 		       "index_name,'') AS index_name FROM all_constraints c LEFT JOIN all_cons_columns cc ON cc.owner=c.owner "
 		       "AND cc.constraint_name=c.constraint_name AND cc.table_name=c.table_name AND cc.position IS NOT NULL "
-		       "LEFT JOIN all_constraints rc ON "
-		       "rc.owner=c.r_owner AND rc."
-		       "constraint_name=c.r_constraint_name LEFT JOIN all_cons_columns rcc ON rcc.owner=rc.owner AND rcc."
-		       "constraint_name=rc.constraint_name AND rcc.table_name=rc.table_name AND rcc.position=cc.position AND "
-		       "rcc.position IS NOT NULL WHERE "
+		       "LEFT JOIN all_constraints rc ON c.constraint_type='R' AND c.r_owner IS NOT NULL AND "
+		       "c.r_constraint_name IS NOT NULL AND rc.owner=c.r_owner AND "
+		       "rc.constraint_name=c.r_constraint_name LEFT JOIN all_cons_columns rcc ON rc.owner IS NOT NULL AND "
+		       "rcc.owner=rc.owner AND rcc.constraint_name=rc.constraint_name AND rcc.table_name=rc.table_name AND "
+		       "rcc.position=cc.position AND rcc.position IS NOT NULL WHERE "
 		       "c.owner=" +
 		       OracleMetadataLiteral(owner) + table_scope +
 		       " AND c.constraint_type IN ('P','U','R','C') ORDER BY "
@@ -678,6 +671,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	if (catalog.GetCatalogType() != "oracle") {
 		throw BinderException("Attached database \"%s\" does not refer to an Oracle database", db_name);
 	}
+	auto &odbc_catalog = catalog.Cast<ODBCCatalog>();
 	auto admission_lock = OracleRelationalMetadataLock(db_name);
 	unique_lock<std::timed_mutex> relational_metadata_guard(*admission_lock, std::defer_lock);
 	if (!relational_metadata_guard.try_lock_for(std::chrono::seconds(10))) {
@@ -691,8 +685,12 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 		sql = OracleCapabilitySQL();
 		phases.probe_calls++;
 	} else {
-		phases.probe_calls++;
-		auto capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe);
+		OracleRelationalCapabilities capabilities;
+		if (!odbc_catalog.TryGetCachedRelationalCapabilities(capabilities)) {
+			phases.probe_calls++;
+			capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe);
+			odbc_catalog.CacheRelationalCapabilities(capabilities);
+		}
 		virtual_columns = capabilities.virtual_columns;
 		sql = OracleRelationalMetadataSQL(category, owner, capabilities, tables);
 	}

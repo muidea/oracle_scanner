@@ -92,6 +92,17 @@ ODBCPoolConnection ODBCConnectionPool::GetConnection() {
 	return result;
 }
 
+void ODBCConnectionPool::SeedConnection(shared_ptr<ODBCConnection> connection) {
+	if (!connection || !connection->IsOpen() || !odbc_use_connection_cache.load(std::memory_order_relaxed)) {
+		return;
+	}
+	lock_guard<mutex> l(connection_lock);
+	if (active_connections < maximum_connections &&
+	    active_connections + connection_cache.size() < maximum_connections) {
+		connection_cache.push_back(std::move(connection));
+	}
+}
+
 void ODBCConnectionPool::ReturnConnection(shared_ptr<ODBCConnection> connection) {
 	bool should_reset = false;
 	{

@@ -280,11 +280,24 @@ static SQLRETURN MeasuredGetData(SQLHSTMT stmt, SQLUSMALLINT column, SQLSMALLINT
 	return SQLGetData(stmt, column, type, data, capacity, length);
 }
 
+static size_t UnboundLeadingDirtyBytes(const vector<char> &buffer) {
+	const size_t probe = MinValue<size_t>(sizeof(SQLWCHAR), buffer.size());
+	for (size_t i = 0; i < probe; i++) {
+		if (buffer[i] != 0) {
+			return buffer.size();
+		}
+	}
+	return 0;
+}
+
 static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const string &query, ODBCQueryMetrics *metrics,
-                            SQLHDBC source_connection) {
+                            SQLHDBC source_connection, vector<char> &buffer, size_t &dirty) {
 	static constexpr size_t CHUNK_SIZE = 8192;
 	static constexpr size_t MAX_VALUE_SIZE = MAX_BIND_BUFFER_SIZE * 16;
-	vector<char> buffer(CHUNK_SIZE);
+	if (buffer.size() != CHUNK_SIZE) {
+		buffer.assign(CHUNK_SIZE, 0);
+		dirty = 0;
+	}
 	for (idx_t i = 0; i < fields.size(); i++) {
 		auto &field = fields[i];
 		if (field.column_bound) {
@@ -308,19 +321,25 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 			continue;
 		}
 		while (true) {
-			memset(buffer.data(), 0, buffer.size());
+			if (dirty > 0) {
+				memset(buffer.data(), 0, MinValue<size_t>(dirty, buffer.size()));
+				dirty = 0;
+			}
 			SQLLEN indicator = 0;
 			auto retcode = MeasuredGetData(stmt, static_cast<SQLUSMALLINT>(i + 1), field.c_type, buffer.data(),
 			                               static_cast<SQLLEN>(buffer.size()), &indicator, metrics);
 			if (indicator == SQL_NULL_DATA) {
+				dirty = UnboundLeadingDirtyBytes(buffer);
 				field.bind_length = SQL_NULL_DATA;
 				field.value_buffer.clear();
 				break;
 			}
 			if (retcode == SQL_NO_DATA) {
+				dirty = UnboundLeadingDirtyBytes(buffer);
 				break;
 			}
 			if (!SQL_SUCCEEDED(retcode)) {
+				dirty = buffer.size();
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query);
 			}
 			size_t payload = 0;
@@ -330,6 +349,13 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 				              : MinValue<size_t>(indicator < 0 ? 0 : static_cast<size_t>(indicator), buffer.size());
 			} else {
 				payload = TextPayloadLength(buffer, field.c_type);
+			}
+			if (retcode == SQL_SUCCESS && indicator >= 0 && static_cast<size_t>(indicator) + sizeof(SQLWCHAR) <= buffer.size() &&
+			    payload <= static_cast<size_t>(indicator)) {
+				dirty = MinValue<size_t>(MaxValue<size_t>(payload, static_cast<size_t>(indicator)) + sizeof(SQLWCHAR),
+				                         buffer.size());
+			} else {
+				dirty = buffer.size();
 			}
 			if (field.value_buffer.size() + payload > MAX_VALUE_SIZE) {
 				throw IOException("Variable-width column %zu exceeds the %zu byte ODBC safety limit for query \"%s\"",
@@ -658,7 +684,8 @@ bool ODBCResult::FetchNext() {
 		return false;
 	}
 
-	ReadUnboundData(fields, stmt.get(), query, metrics, connection ? connection->GetConn() : SQL_NULL_HDBC);
+	ReadUnboundData(fields, stmt.get(), query, metrics, connection ? connection->GetConn() : SQL_NULL_HDBC,
+	                unbound_read_buffer, unbound_read_dirty);
 	HandleTruncatedData();
 
 	for (size_t i = 0; i < fields.size(); i++) {

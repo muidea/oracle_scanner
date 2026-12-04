@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -20,6 +21,13 @@
 
 namespace duckdb {
 class ODBCSchemaEntry;
+
+struct OracleRelationalCapabilities {
+	bool search_condition_vc;
+	bool identity_columns;
+	bool index_expressions;
+	bool virtual_columns;
+};
 
 class ODBCCatalog : public Catalog {
 public:
@@ -80,6 +88,8 @@ public:
 	bool DefaultSchemaWasQuoted() const {
 		return default_schema_was_quoted;
 	}
+	bool TryGetCachedRelationalCapabilities(OracleRelationalCapabilities &out);
+	void CacheRelationalCapabilities(const OracleRelationalCapabilities &caps);
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
@@ -89,6 +99,9 @@ private:
 	string default_schema;
 	bool default_schema_was_quoted = false;
 	ODBCConnectionPool connection_pool;
+	mutex relational_capabilities_lock;
+	bool relational_capabilities_cached = false;
+	OracleRelationalCapabilities cached_relational_capabilities {};
 };
 
 } // namespace duckdb

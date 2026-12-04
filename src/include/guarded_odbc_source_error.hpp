@@ -19,7 +19,7 @@ namespace duckdb {
 // contract identical. The original source state stays separate from the
 // normalized protocol SQLSTATE. No execution outcome is inferred here.
 struct GuardedODBCSourceError {
-	string product, state, code, message, detail;
+	string product, state, code, message, detail, hint, schema, table;
 	static string Quote(const string &value) {
 		const char *hex = "0123456789abcdef";
 		string out = "\"";
@@ -39,9 +39,16 @@ struct GuardedODBCSourceError {
 	string JSON() const {
 		if (message.empty())
 			return "";
-		return "{\"version\":1,\"product\":" + Quote(product.empty() ? "odbc" : product) +
-		       ",\"state\":" + Quote(state) + ",\"code\":" + Quote(code) + ",\"message\":" + Quote(message) +
-		       ",\"detail\":" + Quote(detail) + "}";
+		string out = "{\"version\":1,\"product\":" + Quote(product.empty() ? "odbc" : product) +
+		             ",\"state\":" + Quote(state) + ",\"code\":" + Quote(code) + ",\"message\":" + Quote(message) +
+		             ",\"detail\":" + Quote(detail);
+		if (!hint.empty())
+			out += ",\"hint\":" + Quote(hint);
+		if (!schema.empty())
+			out += ",\"schema\":" + Quote(schema);
+		if (!table.empty())
+			out += ",\"table\":" + Quote(table);
+		return out + "}";
 	}
 };
 // A descriptor/shape refusal is local evidence, never a source connection error.

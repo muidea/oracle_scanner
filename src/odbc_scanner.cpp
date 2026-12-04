@@ -480,23 +480,18 @@ static string OracleRelationalMetadataSQL(const string &category, const string &
 	if (!table_scope.empty())
 		table_scope = " AND c.table_name IN (" + table_scope + ")";
 	if (category == "columnExpressions" || category == "checkExpressions") {
-		// DBMS_XMLGEN safely converts legacy LONG catalog values into XML CLOB.
-		// Values are quoted twice: once for the fixed source SELECT, once for
-		// GETXMLTYPE's argument. No client SQL is accepted by this contract.
+		// Fetch legacy LONG catalog expressions directly via unbound SQLGetData
+		// (matching OracleSparseMetadataSQL). Oracle 11g DBMS_XMLGEN does not
+		// XML-escape '<' inside LONG columns, causing ORA-31011 / LPX-00231 on
+		// CHECK expressions containing '<', '<=' or '<>'.
 		const bool columns = category == "columnExpressions";
 		const string item = columns ? "column_name" : "constraint_name";
 		const string expression = columns ? "data_default" : "search_condition";
 		const string catalog = columns ? "all_tab_cols" : "all_constraints";
-		const string filter = columns ? " AND virtual_column='YES' AND hidden_column='NO'" : " AND constraint_type='C'";
-		const string query = "SELECT c.owner,c.table_name,c." + item + ",c." + expression + " FROM " + catalog +
-		                     " c WHERE c.owner=" + OracleMetadataLiteral(owner) + table_scope + filter;
-		return "SELECT x.owner_name,x.table_name,x.item_name,x.expression FROM XMLTABLE('/ROWSET/ROW' "
-		       "PASSING DBMS_XMLGEN.GETXMLTYPE(" +
-		       OracleMetadataLiteral(query) +
-		       ") COLUMNS owner_name VARCHAR2(128) PATH 'OWNER',table_name VARCHAR2(128) PATH 'TABLE_NAME',"
-		       "item_name VARCHAR2(128) PATH '" +
-		       StringUtil::Upper(item) + "',expression CLOB PATH '" + StringUtil::Upper(expression) +
-		       "') x ORDER BY x.table_name,x.item_name";
+		const string filter = columns ? " AND c.virtual_column='YES' AND c.hidden_column='NO'" : " AND c.constraint_type='C'";
+		return "SELECT c.owner AS owner_name,c.table_name AS table_name,c." + item + " AS item_name,c." + expression +
+		       " AS expression FROM " + catalog + " c WHERE c.owner=" + OracleMetadataLiteral(owner) + table_scope +
+		       filter + " ORDER BY c.table_name,c." + item;
 	}
 
 	if (category == "columnProperties") {

@@ -2,8 +2,12 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "odbc_parameter.hpp"
@@ -130,6 +134,54 @@ int main() {
 		auto col_ref = make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 1);
 		auto local_expr = unpushed_ptr->ToExpression(*col_ref);
 		Require(local_expr != nullptr, "unpushed filter converts to local expression");
+	}
+	{
+		vector<column_t> col_ids {0};
+		vector<string> names {"C_TS"};
+		auto make_or_is_null_dynamic = []() {
+			auto or_expr = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR);
+			or_expr->GetChildrenMutable().push_back(ExpressionFilter::CreateNullCheckExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0), ExpressionType::OPERATOR_IS_NULL));
+			or_expr->GetChildrenMutable().push_back(CreateDynamicFilterExpression(
+			    make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_EQUAL, Value::TIMESTAMP(timestamp_t(0))),
+			    LogicalType::TIMESTAMP));
+			return or_expr;
+		};
+
+		// 5b. CONJUNCTION_AND([Constant, Optional(OR([IsNull, Dynamic]))]) emits Constant only
+		{
+			TableFilterSet fs;
+			auto and_expr = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+			and_expr->GetChildrenMutable().push_back(BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::TIMESTAMP, 0),
+			    make_uniq<BoundConstantExpression>(ts_1bc)));
+			and_expr->GetChildrenMutable().push_back(
+			    CreateOptionalFilterExpression(make_or_is_null_dynamic(), LogicalType::TIMESTAMP));
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(and_expr)));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause ==
+			            "(\"C_TS\" = TO_TIMESTAMP('-0001-01-01 00:00:00.123456', 'SYYYY-MM-DD HH24:MI:SS.FF6'))",
+			        "AND with Optional(OR(IS NULL, Dynamic)) must push mandatory constant only");
+			Require(res.unpushed_filter_columns.empty(), "optional DESC TopN hint must not mark column unpushed");
+		}
+		// 5c. Standalone Optional(OR([IsNull, Dynamic])) -> empty where_clause & empty unpushed_filter_columns
+		{
+			TableFilterSet fs;
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+			                                        make_or_is_null_dynamic(), LogicalType::TIMESTAMP)));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.empty(),
+			        "standalone Optional(OR(IS NULL, Dynamic)) must be safely omitted");
+		}
+		// 5d. Bare CONJUNCTION_OR([IsNull, Dynamic]) -> unpushed fallback (never IS NULL alone)
+		{
+			TableFilterSet fs;
+			fs.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_or_is_null_dynamic()));
+			auto res = ODBCFilterPushdown::TransformFiltersWithFallback(col_ids, &fs, names);
+			Require(res.where_clause.empty() && res.unpushed_filter_columns.size() == 1 &&
+			            res.unpushed_filter_columns[0] == 0,
+			        "bare OR(IS NULL, Dynamic) must fall back cleanly instead of emitting partial IS NULL");
+		}
 	}
 
 	// 6. ODBCParameter contracts (BC SYYYY + TIMESTAMP_TZ DecimalDigits=6 + guards)

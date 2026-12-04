@@ -52,6 +52,11 @@ static bool TryCreateConjunctionExpr(const string &column_name, const vector<uni
 			return false;
 		}
 		if (part.empty()) {
+			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
+				out.clear();
+				return false;
+			}
 			continue;
 		}
 		parts.push_back(std::move(part));

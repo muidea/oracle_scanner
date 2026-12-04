@@ -137,6 +137,7 @@ jobs:
           USE_VCPKG: ${{ steps.meta.outputs.use_vcpkg }}
           VCPKG_TRIPLET: ${{ steps.meta.outputs.vcpkg_triplet }}
           EXTRA_CMAKE_FLAGS: ${{ steps.meta.outputs.extra_cmake_flags }}
+          REL_TAG: ${{ steps.meta.outputs.release_tag }}
         run: |
           export PATH="/usr/lib/ccache:$PATH"
           export EXT_RELEASE_FLAGS="$EXTRA_CMAKE_FLAGS"
@@ -146,6 +147,9 @@ jobs:
             export VCPKG_HOST_TRIPLET="$VCPKG_TRIPLET"
           else
             unset VCPKG_ROOT VCPKG_TOOLCHAIN_PATH VCPKG_INSTALLATION_ROOT
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${REL_TAG}" >/dev/null; then
+            git tag "${REL_TAG}" HEAD
           fi
           make release
 
@@ -198,10 +202,13 @@ jobs:
                   f'Missing guarded CRUD symbol {required_symbol!r} in {ext_bin}'
               )
 
-              footer_tokens = [tok.decode('utf-8', errors='replace') for tok in raw[-512:].split(b'\x00') if tok]
-              print('Footer tokens:', footer_tokens)
-              assert 'v2.0.0' in footer_tokens or b'v2.0.0' in raw[-512:], f'Missing v2.0.0 footer in {ext_bin}'
-              assert 'linux_amd64' in footer_tokens or b'linux_amd64' in raw[-512:], f'Missing linux_amd64 footer in {ext_bin}'
+              assert len(raw) >= 512, f'Extension binary shorter than 512 bytes: {len(raw)}'
+              slots = [raw[-512:][i * 32:(i + 1) * 32].rstrip(b'\x00').decode('utf-8', errors='strict') for i in range(8)]
+              print('Footer slots:', slots)
+              assert slots[4] == rel_tag, f'Footer extension_version {slots[4]!r} != release_tag {rel_tag!r}'
+              assert slots[5] == 'v2.0.0', f'Footer duckdb_version {slots[5]!r} != v2.0.0'
+              assert slots[6] == 'linux_amd64', f'Footer platform {slots[6]!r} != linux_amd64'
+              assert slots[7] == '4', f'Footer format_version {slots[7]!r} != 4'
           except AssertionError as exc:
               print(f'::error::{exc}')
               raise

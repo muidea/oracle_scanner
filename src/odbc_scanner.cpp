@@ -461,9 +461,8 @@ static OracleRelationalCapabilities ProbeOracleRelationalCapabilities(ODBCConnec
 	return capabilities;
 }
 
-static string OracleRelationalMetadataSQL(const string &category, const string &owner,
-                                          const OracleRelationalCapabilities &capabilities,
-                                          const vector<string> &tables) {
+string OracleRelationalMetadataSQL(const string &category, const string &owner,
+                                   const OracleRelationalCapabilities &capabilities, const vector<string> &tables) {
 	string table_scope;
 	for (const auto &table : tables) {
 		if (!table_scope.empty())
@@ -531,9 +530,8 @@ static string OracleRelationalMetadataSQL(const string &category, const string &
 		       "AS index_owner,NVL(c."
 		       "index_name,'') AS index_name FROM all_constraints c LEFT JOIN all_cons_columns cc ON cc.owner=c.owner "
 		       "AND cc.constraint_name=c.constraint_name AND cc.table_name=c.table_name AND cc.position IS NOT NULL "
-		       "LEFT JOIN all_constraints rc ON c.constraint_type='R' AND c.r_owner IS NOT NULL AND "
-		       "c.r_constraint_name IS NOT NULL AND rc.owner=c.r_owner AND "
-		       "rc.constraint_name=c.r_constraint_name LEFT JOIN all_cons_columns rcc ON rc.owner IS NOT NULL AND "
+		       "LEFT JOIN all_constraints rc ON rc.owner=c.r_owner AND "
+		       "rc.constraint_name=c.r_constraint_name LEFT JOIN all_cons_columns rcc ON "
 		       "rcc.owner=rc.owner AND rcc.constraint_name=rc.constraint_name AND rcc.table_name=rc.table_name AND "
 		       "rcc.position=cc.position AND rcc.position IS NOT NULL WHERE "
 		       "c.owner=" +

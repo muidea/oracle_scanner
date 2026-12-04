@@ -17,6 +17,7 @@
 namespace duckdb {
 class ODBCTableEntry;
 class ODBCTransaction;
+struct OracleRelationalCapabilities;
 
 struct ODBCBindData : public FunctionData {
 	explicit ODBCBindData(ODBCTableEntry &table) : table(table) {
@@ -89,5 +90,8 @@ class ODBCClearCacheScopedFunction : public TableFunction {
 public:
 	ODBCClearCacheScopedFunction();
 };
+
+string OracleRelationalMetadataSQL(const string &category, const string &owner,
+                                   const OracleRelationalCapabilities &capabilities, const vector<string> &tables);
 
 } // namespace duckdb

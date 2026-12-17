@@ -1,5 +1,6 @@
 #include "query_odbc_source_error.hpp"
 #include "include/odbc_result.hpp"
+#include "odbc_cancel_guard.hpp"
 #include "odbc_connection.hpp"
 #include "oracle_sparse_metadata.hpp"
 #include "storage/odbc_connection_pool.hpp"
@@ -403,7 +404,8 @@ static vector<LogicalType> CreateChunkTypes(vector<ODBCField> &fields, const ODB
 
 ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBCTypeConfig type_config_p,
                        idx_t affected_rows_p, SQLSMALLINT num_cols_p, shared_ptr<ODBCConnection> connection_p,
-                       ODBCResultStreaming streaming_p, ODBCQueryMetrics *metrics_p)
+                       ODBCResultStreaming streaming_p, ODBCQueryMetrics *metrics_p, ClientContext *context_p,
+                       bool has_deadline_p, std::chrono::steady_clock::time_point deadline_p)
     : query(query_p), stmt(std::move(stmt_p)), type_config(std::move(type_config_p)), affected_rows(affected_rows_p),
       connection(std::move(connection_p)),
       metrics(streaming_p == ODBCResultStreaming::FORCE_MATERIALIZATION ? metrics_p : nullptr),
@@ -424,37 +426,50 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 	}
 
 	try {
-		this->fields = ReadFields(query, stmt.get(), type_config, connection ? connection->GetConn() : SQL_NULL_HDBC);
-
-		if (fields.empty()) {
-			SQLSMALLINT num_cols;
-			SQLRETURN retcode = SQLNumResultCols(stmt.get(), &num_cols);
-			if (SQL_SUCCEEDED(retcode) && num_cols > 0) {
+		{
+			ODBCStatementCancelGuard cancel_guard(context_p, stmt.get(), has_deadline_p, deadline_p);
+			try {
+				cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
 				this->fields =
 				    ReadFields(query, stmt.get(), type_config, connection ? connection->GetConn() : SQL_NULL_HDBC);
-			}
-		}
 
-		if (!fields.empty()) {
-			InitBinds(fields, stmt.get());
-			if (metrics)
-				try {
-					metrics->fields = fields.size();
-					for (const auto &field : fields) {
-						metrics->unbound_fields += !field.column_bound;
-						metrics->long_fields += field.odbc_type == SQL_LONGVARCHAR ||
-						                        field.odbc_type == SQL_WLONGVARCHAR ||
-						                        field.odbc_type == SQL_LONGVARBINARY;
-						auto name = StringUtil::Lower(field.type_name);
-						metrics->lob_fields += name == "clob" || name == "nclob" || name == "blob" || name == "bfile";
+				if (fields.empty()) {
+					SQLSMALLINT num_cols;
+					SQLRETURN retcode = SQLNumResultCols(stmt.get(), &num_cols);
+					cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
+					if (SQL_SUCCEEDED(retcode) && num_cols > 0) {
+						this->fields = ReadFields(query, stmt.get(), type_config,
+						                          connection ? connection->GetConn() : SQL_NULL_HDBC);
 					}
-				} catch (...) { /* Diagnostic allocation failure must not change query results. */
 				}
-			auto ltypes = CreateChunkTypes(fields, type_config);
-			this->data_chunk.Initialize(Allocator::DefaultAllocator(), ltypes);
 
-			if (!is_streaming) {
-				ReadAllData();
+				if (!fields.empty()) {
+					InitBinds(fields, stmt.get());
+					if (metrics)
+						try {
+							metrics->fields = fields.size();
+							for (const auto &field : fields) {
+								metrics->unbound_fields += !field.column_bound;
+								metrics->long_fields += field.odbc_type == SQL_LONGVARCHAR ||
+								                        field.odbc_type == SQL_WLONGVARCHAR ||
+								                        field.odbc_type == SQL_LONGVARBINARY;
+								auto name = StringUtil::Lower(field.type_name);
+								metrics->lob_fields +=
+								    name == "clob" || name == "nclob" || name == "blob" || name == "bfile";
+							}
+						} catch (...) { /* Diagnostic allocation failure must not change query results. */
+						}
+					auto ltypes = CreateChunkTypes(fields, type_config);
+					this->data_chunk.Initialize(Allocator::DefaultAllocator(), ltypes);
+
+					if (!is_streaming) {
+						cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+						ReadAllData(cancel_guard);
+					}
+				}
+			} catch (...) {
+				cancel_guard.ThrowIfInterrupted();
+				throw;
 			}
 		}
 
@@ -479,7 +494,7 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 	metrics = nullptr;
 }
 
-void ODBCResult::ReadAllData() {
+void ODBCResult::ReadAllData(ODBCStatementCancelGuard &cancel_guard) {
 	// 清空现有的缓存
 	cached_chunks.clear();
 
@@ -488,34 +503,42 @@ void ODBCResult::ReadAllData() {
 		return;
 	}
 
-	// 循环读取所有数据，直到没有更多行
-	while (true) {
-		// 创建一个新的数据块
-		auto chunk = make_uniq<DataChunk>();
-		auto ltypes = CreateChunkTypes(fields, type_config);
-		chunk->Initialize(Allocator::DefaultAllocator(), ltypes);
+	try {
+		// 循环读取所有数据，直到没有更多行
+		while (true) {
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+			// 创建一个新的数据块
+			auto chunk = make_uniq<DataChunk>();
+			auto ltypes = CreateChunkTypes(fields, type_config);
+			chunk->Initialize(Allocator::DefaultAllocator(), ltypes);
 
-		idx_t r = 0;
-		for (; r < STANDARD_VECTOR_SIZE; r++) {
-			if (!FetchNext()) {
+			idx_t r = 0;
+			for (; r < STANDARD_VECTOR_SIZE; r++) {
+				if (!FetchNext()) {
+					cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+					break;
+				}
+
+				WriteToChunk(*chunk, r);
+			}
+
+			if (r == 0) {
 				break;
 			}
 
-			WriteToChunk(*chunk, r);
-		}
+			// 设置数据块大小并添加到缓存
+			chunk->SetCardinality(r);
+			cached_chunks.push_back(std::move(chunk));
 
-		if (r == 0) {
-			break;
+			// 如果读取的行数少于标准向量大小，说明已经读取完所有数据
+			if (r < STANDARD_VECTOR_SIZE) {
+				break;
+			}
 		}
-
-		// 设置数据块大小并添加到缓存
-		chunk->SetCardinality(r);
-		cached_chunks.push_back(std::move(chunk));
-
-		// 如果读取的行数少于标准向量大小，说明已经读取完所有数据
-		if (r < STANDARD_VECTOR_SIZE) {
-			break;
-		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+	} catch (...) {
+		cancel_guard.ThrowIfInterrupted();
+		throw;
 	}
 
 	// 重置当前读取位置
@@ -624,7 +647,7 @@ void ODBCResult::MergeSparseMetadataText(idx_t column, const vector<idx_t> &keys
 	MergeOracleMetadataText(cached_chunks, column, keys, sparse ? sparse->cached_chunks : empty);
 }
 
-DataChunk &ODBCResult::NextChunk() {
+DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 	if (is_streaming) {
 		data_chunk.Reset();
 
@@ -634,12 +657,22 @@ DataChunk &ODBCResult::NextChunk() {
 		}
 
 		idx_t r = 0;
-		for (; r < STANDARD_VECTOR_SIZE; r++) {
-			if (!FetchNext()) {
-				stream_exhausted = true;
-				break;
+		{
+			ODBCStatementCancelGuard cancel_guard(context, stmt.get(), 0);
+			try {
+				for (; r < STANDARD_VECTOR_SIZE; r++) {
+					if (!FetchNext()) {
+						cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+						stream_exhausted = true;
+						break;
+					}
+					WriteToChunk(data_chunk, r);
+				}
+				cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+			} catch (...) {
+				cancel_guard.ThrowIfInterrupted();
+				throw;
 			}
-			WriteToChunk(data_chunk, r);
 		}
 
 		data_chunk.SetCardinality(r);
@@ -715,13 +748,13 @@ bool ODBCResult::FetchNext() {
 	return result;
 }
 
-bool ODBCResult::Next() {
+bool ODBCResult::Next(ClientContext *context) {
 	if (current_row_chunk && row_idx + 1 < current_row_chunk->size()) {
 		row_idx += 1;
 		return true;
 	}
 
-	auto &chunk = NextChunk();
+	auto &chunk = NextChunk(context);
 	current_row_chunk = &chunk;
 	row_idx = 0;
 	bool result = chunk.size() > 0;

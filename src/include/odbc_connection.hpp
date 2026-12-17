@@ -16,8 +16,10 @@
 #include "odbc_types.hpp"
 #include "odbc_utils.hpp"
 #include <atomic>
+#include <chrono>
 
 namespace duckdb {
+class ClientContext;
 class ODBCBinaryWriter;
 class ODBCTextWriter;
 struct ODBCBinaryReader;
@@ -108,10 +110,12 @@ public:
 	static shared_ptr<ODBCConnection> Open(ODBCTypeConfig type_config, const string &connection_string);
 	void Execute(const string &query);
 	void Execute(const string &query, vector<Value> params);
-	unique_ptr<ODBCResult> Query(const string &query, ODBCResultStreaming streaming);
-	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming);
+	unique_ptr<ODBCResult> Query(const string &query, ODBCResultStreaming streaming, ClientContext *context = nullptr);
+	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
+	                             ClientContext *context = nullptr);
 	unique_ptr<ODBCResult> QueryWithTimeout(const string &query, ODBCResultStreaming streaming,
-	                                        uint32_t timeout_seconds, ODBCQueryMetrics *metrics = nullptr);
+	                                        uint32_t timeout_seconds, ODBCQueryMetrics *metrics = nullptr,
+	                                        ClientContext *context = nullptr);
 
 	bool IsOpen();
 	void Close();
@@ -140,9 +144,10 @@ public:
 private:
 	unique_ptr<ODBCResult> QueryInternal(const string &query, vector<Value> params, ODBCResultStreaming streaming,
 	                                     ODBCConnectorInterface con_interface, uint32_t timeout_seconds = 0,
-	                                     ODBCQueryMetrics *metrics = nullptr);
+	                                     ODBCQueryMetrics *metrics = nullptr, ClientContext *context = nullptr);
 	idx_t ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
-	                  uint32_t timeout_seconds = 0, ODBCQueryMetrics *metrics = nullptr);
+	                  bool has_deadline = false, std::chrono::steady_clock::time_point deadline = {},
+	                  ODBCQueryMetrics *metrics = nullptr, ClientContext *context = nullptr);
 
 	std::recursive_mutex query_lock;
 	std::atomic<bool> connection_busy {false};

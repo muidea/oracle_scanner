@@ -92,8 +92,8 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 
 			unordered_map<string, unique_ptr<ODBCTableInfo>> table_infos;
 			ODBCTypeConfig type_config(context);
-			auto columns = transaction.GetConnection().Query(columns_query, ODBCResultStreaming::ALLOW_STREAMING);
-			while (columns->Next()) {
+			auto columns = transaction.GetConnection().Query(columns_query, ODBCResultStreaming::ALLOW_STREAMING, &context);
+			while (columns->Next(&context)) {
 				auto table_name = NormalizeObjectName(columns->GetString(0));
 				auto object = object_types.find(table_name);
 				if (object == object_types.end()) {

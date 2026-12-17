@@ -91,7 +91,8 @@ unique_ptr<ODBCResult> ODBCTransaction::Query(const string &query) {
 		throw InternalException("ODBCTransaction::Query called but pool connection is not valid");
 	}
 
-	return pool_connection.GetConnection()->Query(query, ODBCResultStreaming::FORCE_MATERIALIZATION);
+	auto ctx_ptr = context.lock();
+	return pool_connection.GetConnection()->Query(query, ODBCResultStreaming::FORCE_MATERIALIZATION, ctx_ptr.get());
 }
 
 ODBCTransaction &ODBCTransaction::Get(ClientContext &context, Catalog &catalog) {

@@ -144,7 +144,7 @@ static unique_ptr<GlobalTableFunctionState> ODBCInitGlobalState(ClientContext &c
 	auto &transaction = ODBCTransaction::Get(context, bind_data.table.catalog);
 	auto &con = transaction.GetConnection();
 
-	auto query_result = con.Query(select, bind_data.streaming);
+	auto query_result = con.Query(select, bind_data.streaming, &context);
 
 	// 检查查询结果是否为空
 	if (!query_result) {
@@ -207,7 +207,7 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	}
 
 	while (true) {
-		DataChunk &res_chunk = gstate.result->NextChunk();
+		DataChunk &res_chunk = gstate.result->NextChunk(&context);
 
 		// 空结果集，设置输出为空
 		if (res_chunk.size() == 0) {
@@ -380,12 +380,13 @@ static unique_ptr<FunctionData> ODBCQueryBind(ClientContext &context, TableFunct
 	unique_ptr<ODBCResult> result;
 	if (params.empty()) {
 		result = transaction.GetConnection().QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
-		                                                      ORACLE_QUERY_TIMEOUT_SECONDS);
+		                                                      ORACLE_QUERY_TIMEOUT_SECONDS, nullptr, &context);
 	} else {
 		// Keep parameterized oracle_query calls on the existing prepared-statement
 		// path. Metadata queries are literal-only, while callers using params must
 		// retain the ABI's parameter binding semantics.
-		result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION);
+		result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION,
+		                                           &context);
 	}
 	for (auto &field : result->Fields()) {
 		names.push_back(field.name);
@@ -405,7 +406,8 @@ static unique_ptr<GlobalTableFunctionState> ODBCQueryInitGlobalState(ClientConte
 		odbc_result = std::move(bind_data.result);
 	} else {
 		auto &transaction = ODBCTransaction::Get(context, bind_data.catalog);
-		odbc_result = transaction.GetConnection().Query(bind_data.query, ODBCResultStreaming::FORCE_MATERIALIZATION);
+		odbc_result =
+		    transaction.GetConnection().Query(bind_data.query, ODBCResultStreaming::FORCE_MATERIALIZATION, &context);
 	}
 
 	return make_uniq<ODBCGlobalState>(std::move(odbc_result));
@@ -448,9 +450,10 @@ static idx_t OracleCapabilityCount(string value, const string &name) {
 }
 
 static OracleRelationalCapabilities ProbeOracleRelationalCapabilities(ODBCConnection &connection,
-                                                                      ODBCQueryMetrics *metrics = nullptr) {
+                                                                      ODBCQueryMetrics *metrics = nullptr,
+                                                                      ClientContext *context = nullptr) {
 	auto result = connection.QueryWithTimeout(OracleCapabilitySQL(), ODBCResultStreaming::FORCE_MATERIALIZATION,
-	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, metrics);
+	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, metrics, context);
 	if (result->Fields().size() != 4 || !result->Next()) {
 		throw InvalidInputException("Unexpected Oracle relational metadata capability result");
 	}
@@ -690,7 +693,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 		OracleRelationalCapabilities capabilities;
 		if (!odbc_catalog.TryGetCachedRelationalCapabilities(capabilities)) {
 			phases.probe_calls++;
-			capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe);
+			capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe, &context);
 			odbc_catalog.CacheRelationalCapabilities(capabilities);
 		}
 		virtual_columns = capabilities.virtual_columns;
@@ -701,7 +704,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	phases.SetSQL(sql);
 	auto result = connection.QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
 	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS,
-	                                          category == "capabilities" ? &phases.probe : &phases.query);
+	                                          category == "capabilities" ? &phases.probe : &phases.query, &context);
 	if (category == "columnProperties" || category == "indexes") {
 		const idx_t column = category == "columnProperties" ? 5 : 15;
 		const vector<idx_t> keys =
@@ -713,7 +716,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 			const auto before_fetch = phases.query.fetch_us;
 			phases.category_calls++;
 			sparse = connection.QueryWithTimeout(sparse_sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
-			                                     ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, &phases.query);
+			                                     ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, &phases.query, &context);
 			phases.sparse_rows = phases.query.rows - before_rows;
 			phases.sparse_fetch_us = phases.query.fetch_us - before_fetch;
 		}

@@ -14,6 +14,7 @@ namespace duckdb {
 class ODBCOptimizer {
 public:
 	static void Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
+	static void OptimizeODBCScan(ClientContext &context, unique_ptr<LogicalOperator> &op);
 };
 
 } // namespace duckdb

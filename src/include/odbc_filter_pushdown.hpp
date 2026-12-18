@@ -26,9 +26,9 @@ public:
 	static ODBCFilterPushdownResult TransformFiltersWithFallback(const vector<column_t> &column_ids,
 	                                                             optional_ptr<TableFilterSet> filters,
 	                                                             const vector<string> &names);
+	static bool TryTransformFilter(const string &column_name, TableFilter &filter, string &out);
 
 private:
-	static bool TryTransformFilter(const string &column_name, TableFilter &filter, string &out);
 	static string TransformComparison(ExpressionType type);
 	static bool TryCreateExpression(const string &column_name, vector<unique_ptr<TableFilter>> &filters,
 	                                const string &op, string &out);

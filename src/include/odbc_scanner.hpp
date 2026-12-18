@@ -19,6 +19,24 @@ class ODBCTableEntry;
 class ODBCTransaction;
 struct OracleRelationalCapabilities;
 
+struct OracleOrderByItem {
+	idx_t column_index = 0;
+	OrderType direction = OrderType::ASCENDING;
+	OrderByNullType null_order = OrderByNullType::NULLS_LAST;
+};
+
+struct OracleSelectColumn {
+	string remote_name;
+	bool is_row_id = false;
+	bool is_timestamp_tz = false;
+};
+
+struct OracleOrderBySQLItem {
+	string remote_name;
+	OrderType direction = OrderType::ASCENDING;
+	OrderByNullType null_order = OrderByNullType::NULLS_LAST;
+};
+
 struct ODBCBindData : public FunctionData {
 	explicit ODBCBindData(ODBCTableEntry &table) : table(table) {
 	}
@@ -27,8 +45,12 @@ struct ODBCBindData : public FunctionData {
 	vector<ODBCType> odbc_types;
 	vector<string> names;
 	vector<string> remote_names;
+	vector<string> source_types;
 	vector<LogicalType> types;
-	string limit;
+	vector<OracleOrderByItem> order_by;
+	bool has_limit = false;
+	idx_t limit_count = 0;
+	idx_t offset_count = 0;
 	ODBCResultStreaming streaming = ODBCResultStreaming::UNINITIALIZED;
 
 public:
@@ -93,5 +115,12 @@ public:
 
 string OracleRelationalMetadataSQL(const string &category, const string &owner,
                                    const OracleRelationalCapabilities &capabilities, const vector<string> &tables);
+
+bool IsOracleOrderByColumnPushable(const LogicalType &duckdb_type, const string &oracle_source_type);
+
+string BuildOracleScanSQL(const string &schema_name, const string &table_name,
+                          const vector<OracleSelectColumn> &select_columns, const string &where_clause,
+                          const vector<OracleOrderBySQLItem> &order_by, bool has_limit, idx_t limit_count,
+                          idx_t offset_count, bool allow_limit_pushdown);
 
 } // namespace duckdb

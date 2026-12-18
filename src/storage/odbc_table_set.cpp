@@ -121,6 +121,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 				ColumnDefinition column(std::move(column_name), std::move(column_type));
 				table_info->create_info->columns.AddColumn(std::move(column));
 				table_info->remote_column_names.push_back(std::move(remote_column_name));
+				table_info->source_column_types.push_back(std::move(type_info.type_name));
 			}
 
 			idx_t loaded_count = 0;
@@ -266,6 +267,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 	    TO_CHAR(DATA_SCALE)
 	FROM ALL_TAB_COLUMNS
 	WHERE OWNER = ${SCHEMA_NAME}
+	  AND COLUMN_ID IS NOT NULL
 	  AND TABLE_NAME = ${TABLE_NAME}
 	ORDER BY COLUMN_ID
 	)",
@@ -289,6 +291,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 			ColumnDefinition column(std::move(column_name), ODBCTypes::TypeToLogicalType(type_config, type_info));
 			table_info->create_info->columns.AddColumn(std::move(column));
 			table_info->remote_column_names.push_back(std::move(remote_column_name));
+			table_info->source_column_types.push_back(std::move(type_info.type_name));
 		}
 		if (!table_info->remote_column_names.empty()) {
 			return table_info;
@@ -310,6 +313,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 		ColumnDefinition column(std::move(column_name), field.duckdb_type);
 		table_info->create_info->columns.AddColumn(std::move(column));
 		table_info->remote_column_names.push_back(std::move(remote_column_name));
+		table_info->source_column_types.emplace_back();
 	}
 	return table_info;
 }

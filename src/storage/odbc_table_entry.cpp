@@ -20,7 +20,7 @@ ODBCTableEntry::ODBCTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Cre
 
 ODBCTableEntry::ODBCTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, ODBCTableInfo &info)
     : TableCatalogEntry(catalog, schema, *info.create_info), remote_column_names(info.remote_column_names),
-      is_view(info.is_view) {
+      source_column_types(info.source_column_types), is_view(info.is_view) {
 	this->internal = TableIsInternal(schema, name);
 }
 
@@ -43,6 +43,11 @@ TableFunction ODBCTableEntry::GetScanFunction(ClientContext &context, unique_ptr
 			result->remote_names.push_back(remote_column_names[column_index]);
 		} else {
 			result->remote_names.push_back(col.GetName());
+		}
+		if (column_index < source_column_types.size()) {
+			result->source_types.push_back(source_column_types[column_index]);
+		} else {
+			result->source_types.emplace_back();
 		}
 		column_index++;
 	}

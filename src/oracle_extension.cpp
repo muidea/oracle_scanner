@@ -151,6 +151,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("oracle_experimental_filter_pushdown",
 	                          "Whether or not to use filter pushdown (currently experimental)", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(true));
+	config.AddExtensionOption("oracle_topn_pushdown",
+	                          "Whether to push down ORDER BY ... LIMIT [OFFSET] (TopN) queries to Oracle",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("oracle_debug_show_queries", "DEBUG SETTING: print all queries sent to Oracle to stdout",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), SetODBCDebugQueryPrint);
 	config.AddExtensionOption("oracle_session_time_zone",

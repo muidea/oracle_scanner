@@ -515,8 +515,8 @@ string OracleRelationalMetadataSQL(const string &category, const string &owner,
 		       "AS default_definition," +
 		       identity_generation + " AS identity_generation," + virtual_column +
 		       " AS virtual_column,c.data_type AS data_type FROM " + column_catalog + " c" + identity_join +
-		       " WHERE c.owner=" + OracleMetadataLiteral(owner) + table_scope + visible_condition +
-		       " ORDER BY c.table_name,c.column_id";
+		       " WHERE c.owner=" + OracleMetadataLiteral(owner) + " AND c.column_id IS NOT NULL" + table_scope +
+		       visible_condition + " ORDER BY c.table_name,c.column_id";
 	}
 	if (category == "constraints") {
 		// SEARCH_CONDITION is LONG on Oracle 11g. ODBC drivers cannot bind it

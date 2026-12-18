@@ -680,12 +680,39 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 				dict_view->clear();
 		}
 	};
+	bool use_all_views = false;
+	auto view = [&](const char *suffix) -> string {
+		return string(use_all_views ? "ALL_" : "DBA_") + suffix;
+	};
 	stage = "source_objects";
+	const string objects_sql_tail = " WHERE OWNER=" + owner + " AND OBJECT_NAME=" + table +
+	                                " AND OBJECT_TYPE='TABLE' AND SUBOBJECT_NAME IS NULL";
+	const string objects_select = "SELECT "
+	                              "TO_CHAR(OBJECT_ID),COALESCE(TO_CHAR(DATA_OBJECT_ID),'0'),TO_CHAR(CREATED,'YYYYMMDDHH24MISS')"
+	                              ",TO_CHAR(LAST_DDL_TIME,'YYYYMMDDHH24MISS'),STATUS FROM ";
+	vector<vector<string>> objects;
 	set_view("DBA_OBJECTS");
-	auto objects = s.Rows("SELECT "
-	                      "TO_CHAR(OBJECT_ID),COALESCE(TO_CHAR(DATA_OBJECT_ID),'0'),TO_CHAR(CREATED,'YYYYMMDDHH24MISS')"
-	                      ",TO_CHAR(LAST_DDL_TIME,'YYYYMMDDHH24MISS'),STATUS FROM DBA_OBJECTS WHERE OWNER=" +
-	                      owner + " AND OBJECT_NAME=" + table + " AND OBJECT_TYPE='TABLE' AND SUBOBJECT_NAME IS NULL");
+	try {
+		objects = s.Rows(objects_select + "DBA_OBJECTS" + objects_sql_tail);
+	} catch (const GuardedODBCLocalRejection &) {
+		if (s.source.code != "942" && s.source.state != "42S02")
+			throw;
+		const auto saved_source = s.source;
+		const auto saved_error = s.error;
+		s.source = GuardedODBCSourceError{};
+		s.error.clear();
+		set_view(nullptr);
+		auto who = s.Rows("SELECT SYS_CONTEXT('USERENV','SESSION_USER'),SYS_CONTEXT('USERENV','CURRENT_USER') FROM DUAL");
+		if (who.size() != 1 || who[0][0] != d.schema || who[0][1] != d.schema) {
+			s.source = saved_source;
+			s.error = saved_error;
+			set_view("DBA_OBJECTS");
+			Reject();
+		}
+		use_all_views = true;
+		set_view("ALL_OBJECTS");
+		objects = s.Rows(objects_select + "ALL_OBJECTS" + objects_sql_tail);
+	}
 	if (objects.size() != 1 || objects[0][4] != "VALID")
 		Reject();
 	auto sys_has_column = [&](const char *tbl, const char *col) {
@@ -696,63 +723,85 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			Reject();
 		return flag == "1";
 	};
-	const bool has_con_id = sys_has_column("V_$LOCKED_OBJECT", "CON_ID");
-	const bool has_external_col = sys_has_column("DBA_TABLES", "EXTERNAL");
-	const bool has_identity_col = sys_has_column("DBA_TAB_COLS", "IDENTITY_COLUMN");
-	const bool has_default_on_null = sys_has_column("DBA_TAB_COLS", "DEFAULT_ON_NULL");
-	const bool has_user_generated = sys_has_column("DBA_TAB_COLS", "USER_GENERATED");
-	const bool has_search_condition_vc = sys_has_column("DBA_CONSTRAINTS", "SEARCH_CONDITION_VC");
+	const string tables_view = view("TABLES");
+	const string external_tables_view = view("EXTERNAL_TABLES");
+	const string triggers_view = view("TRIGGERS");
+	const string policies_view = view("POLICIES");
+	const string mviews_view = view("MVIEWS");
+	const string mview_logs_view = view("MVIEW_LOGS");
+	const string constraints_view = view("CONSTRAINTS");
+	const string tab_cols_view = view("TAB_COLS");
+	const string tab_identity_cols_view = view("TAB_IDENTITY_COLS");
+	const string indexes_view = view("INDEXES");
+	const string ind_columns_view = view("IND_COLUMNS");
+	const string lobs_view = view("LOBS");
+	const string ind_expressions_view = view("IND_EXPRESSIONS");
+	const string cons_columns_view = view("CONS_COLUMNS");
+
+	const bool has_con_id = !use_all_views && sys_has_column("V_$LOCKED_OBJECT", "CON_ID");
+	const bool has_external_col = sys_has_column(tables_view.c_str(), "EXTERNAL");
+	const bool has_identity_col = sys_has_column(tab_cols_view.c_str(), "IDENTITY_COLUMN");
+	const bool has_default_on_null = sys_has_column(tab_cols_view.c_str(), "DEFAULT_ON_NULL");
+	const bool has_user_generated = sys_has_column(tab_cols_view.c_str(), "USER_GENERATED");
+	const bool has_search_condition_vc = sys_has_column(constraints_view.c_str(), "SEARCH_CONDITION_VC");
 	stage = "source_locks";
-	set_view("V$LOCKED_OBJECT");
-	string lock_query = "SELECT TO_CHAR(COUNT(*)) FROM V$LOCKED_OBJECT WHERE OBJECT_ID=" + objects[0][0] +
-	                    " AND LOCKED_MODE=6 AND SESSION_ID=TO_NUMBER(SYS_CONTEXT('USERENV','SID'))";
-	if (has_con_id)
-		lock_query += " AND CON_ID=TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))";
-	if (s.Scalar(lock_query) == "0")
-		Reject();
+	if (!use_all_views) {
+		set_view("V$LOCKED_OBJECT");
+		string lock_query = "SELECT TO_CHAR(COUNT(*)) FROM V$LOCKED_OBJECT WHERE OBJECT_ID=" + objects[0][0] +
+		                    " AND LOCKED_MODE=6 AND SESSION_ID=TO_NUMBER(SYS_CONTEXT('USERENV','SID'))";
+		if (has_con_id)
+			lock_query += " AND CON_ID=TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))";
+		if (s.Scalar(lock_query) == "0")
+			Reject();
+	} else {
+		set_view(nullptr);
+	}
 	stage = "source_table";
-	set_view("DBA_TABLES");
-	string table_query = "SELECT TO_CHAR(COUNT(*)) FROM DBA_TABLES WHERE " + filter +
+	set_view(tables_view.c_str());
+	string table_query = "SELECT TO_CHAR(COUNT(*)) FROM " + tables_view + " WHERE " + filter +
 	                     " AND TEMPORARY='N' AND SECONDARY='N' AND NESTED='NO' AND PARTITIONED='NO' AND IOT_TYPE "
 	                     "IS NULL AND CLUSTER_NAME IS NULL AND READ_ONLY='NO' AND DROPPED='NO'";
 	if (has_external_col)
 		table_query += " AND EXTERNAL='NO'";
 	if (s.Scalar(table_query) != "1")
 		Reject();
-	set_view("DBA_EXTERNAL_TABLES");
-	if (!has_external_col && s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_EXTERNAL_TABLES WHERE " + filter) != "0")
+	set_view(external_tables_view.c_str());
+	if (!has_external_col &&
+	    s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + external_tables_view + " WHERE " + filter) != "0")
 		Reject();
 	stage = "source_triggers";
-	set_view("DBA_TRIGGERS");
-	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_TRIGGERS WHERE TABLE_OWNER=" + owner +
+	set_view(triggers_view.c_str());
+	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + triggers_view + " WHERE TABLE_OWNER=" + owner +
 	             " AND TABLE_NAME=" + table) != "0")
 		Reject();
 	stage = "source_policies";
-	set_view("DBA_POLICIES");
-	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_POLICIES WHERE OBJECT_OWNER=" + owner +
+	set_view(policies_view.c_str());
+	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + policies_view + " WHERE OBJECT_OWNER=" + owner +
 	             " AND OBJECT_NAME=" + table) != "0")
 		Reject();
 	stage = "source_mviews";
-	set_view("DBA_MVIEWS");
-	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_MVIEWS WHERE OWNER=" + owner + " AND MVIEW_NAME=" + table) != "0")
+	set_view(mviews_view.c_str());
+	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + mviews_view + " WHERE OWNER=" + owner +
+	             " AND MVIEW_NAME=" + table) != "0")
 		Reject();
-	set_view("DBA_MVIEW_LOGS");
-	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_MVIEW_LOGS WHERE LOG_OWNER=" + owner + " AND MASTER=" + table) !=
-	    "0")
+	set_view(mview_logs_view.c_str());
+	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + mview_logs_view + " WHERE LOG_OWNER=" + owner +
+	             " AND MASTER=" + table) != "0")
 		Reject();
 	stage = "source_references";
-	set_view("DBA_CONSTRAINTS");
+	set_view(constraints_view.c_str());
 	auto parent_keys =
-	    s.Rows("SELECT CONSTRAINT_NAME FROM DBA_CONSTRAINTS WHERE " + filter + " AND CONSTRAINT_TYPE IN('P','U')");
+	    s.Rows("SELECT CONSTRAINT_NAME FROM " + constraints_view + " WHERE " + filter +
+	           " AND CONSTRAINT_TYPE IN('P','U')");
 	if (parent_keys.size() > 1024)
 		Reject();
 	for (auto &key : parent_keys)
-		if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_CONSTRAINTS WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" + owner +
-		             " AND R_CONSTRAINT_NAME=" + Literal(key[0])) != "0")
+		if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + constraints_view + " WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" +
+		             owner + " AND R_CONSTRAINT_NAME=" + Literal(key[0])) != "0")
 			Reject();
 
 	stage = "source_columns";
-	set_view("DBA_TAB_COLS");
+	set_view(tab_cols_view.c_str());
 	string col_query =
 	    "SELECT "
 	    "COLUMN_NAME,DATA_TYPE,NULLABLE,COALESCE(TO_CHAR(COLUMN_ID),'0'),COALESCE(TO_CHAR(DATA_PRECISION),'0'),"
@@ -760,7 +809,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	    "COALESCE(CHAR_USED,'-'),COALESCE(DATA_TYPE_OWNER,'-'),COALESCE(TO_CHAR(DEFAULT_LENGTH),'0')," +
 	    string(has_identity_col ? "COALESCE(IDENTITY_COLUMN,'NO')" : "'NO'") +
 	    ",DATA_DEFAULT "
-	    "FROM DBA_TAB_COLS WHERE " +
+	    "FROM " +
+	    tab_cols_view + " WHERE " +
 	    filter + " AND HIDDEN_COLUMN='NO' AND VIRTUAL_COLUMN='NO'";
 	if (has_default_on_null)
 		col_query += " AND COALESCE(DEFAULT_ON_NULL,'NO')='NO'";
@@ -773,7 +823,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	                                "HIDDEN_COLUMN='YES' AND VIRTUAL_COLUMN='YES' AND COLUMN_ID IS NULL AND "
 	                                "COLUMN_NAME LIKE 'SYS!_NC%$' ESCAPE '!'";
 	auto hidden_virtual_rows =
-	    s.Rows("SELECT COLUMN_NAME FROM DBA_TAB_COLS WHERE " + filter + " AND " + sys_virtual_cond);
+	    s.Rows("SELECT COLUMN_NAME FROM " + tab_cols_view + " WHERE " + filter + " AND " + sys_virtual_cond);
 	std::unordered_set<string> hidden_virtual_sys_cols;
 	for (const auto &hv : hidden_virtual_rows) {
 		hidden_virtual_sys_cols.insert(hv[0]);
@@ -788,7 +838,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		count_filter += " AND NOT (USER_GENERATED='NO' AND HIDDEN_COLUMN='YES' AND VIRTUAL_COLUMN='NO' AND "
 		                "COLUMN_ID IS NULL AND COLUMN_NAME LIKE 'SYS!_NC%$' ESCAPE '!')";
 	}
-	auto count = s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM DBA_TAB_COLS WHERE " + count_filter);
+	auto count = s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + tab_cols_view + " WHERE " + count_filter);
 	if (cols.empty() || cols.size() > 1024 || count != std::to_string(cols.size()))
 		Reject();
 	bool any_identity = false;
@@ -805,9 +855,9 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	vector<vector<string>> identity_cols;
 	std::unordered_set<string> identity_always_cols;
 	if (any_identity) {
-		set_view("DBA_TAB_IDENTITY_COLS");
-		identity_cols = s.Rows("SELECT COLUMN_NAME,GENERATION_TYPE FROM DBA_TAB_IDENTITY_COLS WHERE " + filter +
-		                       " ORDER BY COLUMN_NAME");
+		set_view(tab_identity_cols_view.c_str());
+		identity_cols = s.Rows("SELECT COLUMN_NAME,GENERATION_TYPE FROM " + tab_identity_cols_view + " WHERE " +
+		                       filter + " ORDER BY COLUMN_NAME");
 		for (const auto &ic : identity_cols) {
 			if (ic[1] == "ALWAYS")
 				identity_always_cols.insert(ic[0]);
@@ -835,17 +885,19 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	}
 
 	stage = "source_constraints";
-	set_view("DBA_CONSTRAINTS");
+	set_view(constraints_view.c_str());
 	vector<vector<string>> constraints;
 	if (has_search_condition_vc) {
 		constraints = s.Rows(
 		    "SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,DEFERRABLE,DEFERRED,STATUS,VALIDATED,COALESCE(SEARCH_CONDITION_VC,"
-		    "' '),TO_CHAR(LAST_CHANGE,'YYYYMMDDHH24MISS') FROM DBA_CONSTRAINTS WHERE " +
+		    "' '),TO_CHAR(LAST_CHANGE,'YYYYMMDDHH24MISS') FROM " +
+		    constraints_view + " WHERE " +
 		    filter + " ORDER BY CONSTRAINT_NAME");
 	} else {
 		auto raw_constraints = s.RowsAllowNull(
 		    "SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,DEFERRABLE,DEFERRED,STATUS,VALIDATED,TO_CHAR(LAST_CHANGE,"
-		    "'YYYYMMDDHH24MISS'),SEARCH_CONDITION FROM DBA_CONSTRAINTS WHERE " +
+		    "'YYYYMMDDHH24MISS'),SEARCH_CONDITION FROM " +
+		    constraints_view + " WHERE " +
 		    filter + " ORDER BY CONSTRAINT_NAME");
 		for (auto &row : raw_constraints) {
 			if (row.size() != 8)
@@ -867,14 +919,16 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			Reject();
 	}
 	stage = "source_indexes";
-	set_view("DBA_INDEXES");
+	set_view(indexes_view.c_str());
 	auto indexes = s.Rows(
 	    "SELECT INDEX_NAME,INDEX_TYPE,UNIQUENESS,STATUS,PARTITIONED,TEMPORARY,VISIBILITY,COALESCE(FUNCIDX_STATUS,'-') "
-	    "FROM DBA_INDEXES WHERE TABLE_OWNER=" +
+	    "FROM " +
+	    indexes_view + " WHERE TABLE_OWNER=" +
 	    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME");
-	set_view("DBA_IND_COLUMNS");
+	set_view(ind_columns_view.c_str());
 	auto keys = s.Rows(
-	    "SELECT INDEX_NAME,COLUMN_NAME,TO_CHAR(COLUMN_POSITION),DESCEND FROM DBA_IND_COLUMNS WHERE TABLE_OWNER=" +
+	    "SELECT INDEX_NAME,COLUMN_NAME,TO_CHAR(COLUMN_POSITION),DESCEND FROM " + ind_columns_view +
+	    " WHERE TABLE_OWNER=" +
 	    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME,COLUMN_POSITION");
 	std::unordered_set<string> lob_indexes;
 	std::unordered_set<string> pure_desc_indexes;
@@ -890,8 +944,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		}
 	}
 	if (need_lob_lookup) {
-		set_view("DBA_LOBS");
-		auto lobs = s.Rows("SELECT INDEX_NAME FROM DBA_LOBS WHERE " + filter);
+		set_view(lobs_view.c_str());
+		auto lobs = s.Rows("SELECT INDEX_NAME FROM " + lobs_view + " WHERE " + filter);
 		for (auto &l : lobs)
 			lob_indexes.insert(l[0]);
 	}
@@ -902,9 +956,10 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			real_col_names.insert(c[0]);
 			real_col_quoted.insert(Identifier(c[0]));
 		}
-		set_view("DBA_IND_EXPRESSIONS");
+		set_view(ind_expressions_view.c_str());
 		expr_rows = s.RowsAllowNull(
-		    "SELECT INDEX_NAME,TO_CHAR(COLUMN_POSITION),COLUMN_EXPRESSION FROM DBA_IND_EXPRESSIONS WHERE TABLE_OWNER=" +
+		    "SELECT INDEX_NAME,TO_CHAR(COLUMN_POSITION),COLUMN_EXPRESSION FROM " + ind_expressions_view +
+		    " WHERE TABLE_OWNER=" +
 		    owner + " AND TABLE_NAME=" + table + " ORDER BY INDEX_NAME,COLUMN_POSITION");
 		std::unordered_map<string, string> expr_by_key;
 		std::unordered_map<string, idx_t> expr_count_by_index;
@@ -964,9 +1019,10 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if (!ok_type || i[3] != "VALID" || i[4] != "NO" || i[5] != "N" || i[6] != "VISIBLE")
 			Reject();
 	}
-	set_view("DBA_CONS_COLUMNS");
+	set_view(cons_columns_view.c_str());
 	auto conscols =
-	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,COALESCE(TO_CHAR(POSITION),'0') FROM DBA_CONS_COLUMNS WHERE " +
+	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,COALESCE(TO_CHAR(POSITION),'0') FROM " + cons_columns_view +
+	           " WHERE " +
 	           filter + " ORDER BY CONSTRAINT_NAME,POSITION");
 	string single_pk_column_name;
 	for (auto &con : constraints) {
@@ -985,9 +1041,9 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	set_view(nullptr);
 	auto identity = s.Rows(string("SELECT SYS_CONTEXT('USERENV','DB_UNIQUE_NAME'),SYS_CONTEXT('USERENV','SERVICE_NAME'),") +
 	                       (has_con_id ? "SYS_CONTEXT('USERENV','CON_ID')" : "'0'") + " FROM DUAL");
-	auto revision = JSONRows(identity) + JSONRows(objects) + JSONRows(cols) + JSONRows(constraints) +
-	                JSONRows(indexes) + JSONRows(keys) + JSONRows(expr_rows) + JSONRows(conscols) +
-	                JSONRows(identity_cols);
+	auto revision = string(use_all_views ? "ALL:" : "DBA:") + JSONRows(identity) + JSONRows(objects) + JSONRows(cols) +
+	                JSONRows(constraints) + JSONRows(indexes) + JSONRows(keys) + JSONRows(expr_rows) +
+	                JSONRows(conscols) + JSONRows(identity_cols);
 	string out = "{\"database\":" + JSON(identity[0][1]) + ",\"schema\":" + JSON(d.schema) +
 	             ",\"table\":" + JSON(d.table) + ",\"object_id\":" + JSON(objects[0][0]) +
 	             ",\"revision\":" + JSON(revision) + ",\"columns\":[";

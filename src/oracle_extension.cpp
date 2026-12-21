@@ -3,6 +3,7 @@
 #include "odbc_exact_numeric.hpp"
 
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_storage.hpp"
 #include "oracle_scanner_extension.hpp"
 #include "oracle_temporal_utils.hpp"
@@ -121,6 +122,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ODBCQueryFunction query_function;
 	loader.RegisterFunction(query_function);
+	static auto bind_fn = +[](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+	                          vector<string> &names) -> unique_ptr<FunctionData> {
+		names = {"rows_fetched", "bytes_fetched"};
+		return_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		return make_uniq<FQEFetchMetricsBindData>("fqe_oracle_fetch_metrics");
+	};
+	RegisterFQEFetchMetricsFunction(loader, "oracle_fetch_metrics", bind_fn);
 
 	ODBCMetadataFunction metadata_function;
 	loader.RegisterFunction(metadata_function);

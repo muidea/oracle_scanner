@@ -14,7 +14,10 @@
 #include "oracle_odbc_unicode.hpp"
 #include "oracle_temporal_utils.hpp"
 
+#include <climits>
+#include <codecvt>
 #include <cstdlib>
+#include <locale>
 #include <mutex>
 namespace duckdb {
 
@@ -452,6 +455,120 @@ unique_ptr<ODBCResult> ODBCConnection::QueryWithTimeout(const string &query, ODB
 	}
 	return QueryInternal(query, vector<Value>(), streaming, ODBCConnectorInterface::PREPARED_STATEMENT, timeout_seconds,
 	                     metrics, context);
+}
+
+static string UTF16UnitsToUTF8Oracle(const SQLWCHAR *data, size_t code_units) {
+	if (!data || code_units == 0) {
+		return string();
+	}
+	std::u16string utf16;
+	utf16.reserve(code_units);
+	for (size_t i = 0; i < code_units; i++) {
+		utf16.push_back(static_cast<char16_t>(data[i]));
+	}
+	std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> converter;
+	return converter.to_bytes(utf16);
+}
+
+static string StripTrailingSemicolonsOracle(const string &sql) {
+	string stripped = sql;
+	StringUtil::RTrim(stripped);
+	while (!stripped.empty() && stripped.back() == ';') {
+		stripped.pop_back();
+		StringUtil::RTrim(stripped);
+	}
+	return stripped;
+}
+
+void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds, vector<string> &names,
+                                   vector<LogicalType> &types, ClientContext *context) {
+	names.clear();
+	types.clear();
+	bool expected = false;
+	if (!connection_busy.compare_exchange_strong(expected, true)) {
+		throw IOException("ODBC connection is busy executing another query \"%s\"\n", query.c_str());
+	}
+	bool fallback_zero_row = false;
+	try {
+		if (!CheckConnectionHealth()) {
+			throw IOException("ODBC connection is not healthy for query \"%s\"\n", query.c_str());
+		}
+		lock_guard<std::recursive_mutex> l(query_lock);
+		auto hdbc = GetConn();
+		if (!hdbc) {
+			throw IOException("ODBC connection is not open for query \"%s\"\n", query.c_str());
+		}
+		ODBCStatementPtr statement(nullptr, ODBCStatementDelete);
+		SQLHSTMT hstmt = SQL_NULL_HSTMT;
+		SQLRETURN retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
+		statement.reset(hstmt);
+		if (!SQL_SUCCEEDED(retcode)) {
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query);
+		}
+		const bool has_deadline = timeout_seconds > 0;
+		const auto deadline = has_deadline
+		                          ? (std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds))
+		                          : std::chrono::steady_clock::time_point {};
+		ODBCStatementCancelGuard cancel_guard(context, statement.get(), has_deadline, deadline);
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
+		retcode = OracleODBCPrepareUTF8(statement.get(), query);
+		if (!SQL_SUCCEEDED(retcode)) {
+			cancel_guard.ThrowIfInterrupted();
+			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
+		}
+		SQLSMALLINT num_cols = 0;
+		retcode = SQLNumResultCols(statement.get(), &num_cols);
+		if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
+			fallback_zero_row = true;
+		} else {
+			for (SQLSMALLINT i = 0; i < num_cols; i++) {
+				vector<SQLWCHAR> col_name(256);
+				SQLCHAR type_name_buf[256] = {};
+				SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
+				SQLULEN column_size = 0;
+				SQLLEN unused_attr = 0;
+				retcode = SQLDescribeColW(statement.get(), i + 1, col_name.data(),
+				                          static_cast<SQLSMALLINT>(col_name.size()), &name_len, &data_type,
+				                          &column_size, &decimal_digits, &nullable);
+				if (SQL_SUCCEEDED(retcode) && name_len >= static_cast<SQLSMALLINT>(col_name.size()) &&
+				    name_len < SHRT_MAX) {
+					col_name.resize(static_cast<size_t>(name_len) + 1);
+					retcode = SQLDescribeColW(statement.get(), i + 1, col_name.data(),
+					                          static_cast<SQLSMALLINT>(col_name.size()), &name_len, &data_type,
+					                          &column_size, &decimal_digits, &nullable);
+				}
+				if (!SQL_SUCCEEDED(retcode)) {
+					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
+				}
+				string type_name;
+				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
+				                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
+				    type_name_len > 0) {
+					type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
+				}
+				names.push_back(UTF16UnitsToUTF8Oracle(col_name.data(), name_len > 0 ? static_cast<size_t>(name_len) : 0));
+				types.push_back(
+				    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
+			}
+		}
+		statement.reset();
+		ReleaseConnection();
+	} catch (...) {
+		ReleaseConnection();
+		throw;
+	}
+	if (fallback_zero_row) {
+		auto stripped = StripTrailingSemicolonsOracle(query);
+		auto desc_sql = "SELECT * FROM (" + stripped + ") __fqe_desc WHERE 1=0";
+		auto res = timeout_seconds > 0
+		               ? QueryWithTimeout(desc_sql, ODBCResultStreaming::FORCE_MATERIALIZATION, timeout_seconds,
+		                                  nullptr, context)
+		               : Query(desc_sql, ODBCResultStreaming::FORCE_MATERIALIZATION, context);
+		for (auto &field : res->Fields()) {
+			names.push_back(field.name);
+			types.push_back(field.duckdb_type);
+		}
+	}
 }
 
 void ODBCConnection::Execute(const string &query) {

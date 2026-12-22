@@ -92,7 +92,8 @@ unique_ptr<ODBCResult> ODBCTransaction::Query(const string &query) {
 	}
 
 	auto ctx_ptr = context.lock();
-	return pool_connection.GetConnection()->Query(query, ODBCResultStreaming::FORCE_MATERIALIZATION, ctx_ptr.get());
+	return pool_connection.GetConnection()->QueryWithTimeout(query, ODBCResultStreaming::FORCE_MATERIALIZATION, 60,
+	                                                         nullptr, ctx_ptr.get());
 }
 
 ODBCTransaction &ODBCTransaction::Get(ClientContext &context, Catalog &catalog) {

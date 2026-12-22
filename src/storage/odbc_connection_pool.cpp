@@ -45,16 +45,34 @@ ODBCConnectionPool::ODBCConnectionPool(ODBCCatalog &odbc_catalog, idx_t maximum_
     : odbc_catalog(odbc_catalog), active_connections(0), maximum_connections(maximum_connections_p) {
 }
 
-ODBCPoolConnection ODBCConnectionPool::GetConnectionInternal() {
-	// check if we have any cached connections left
-	if (!connection_cache.empty()) {
-		active_connections++;
-		auto connection = ODBCPoolConnection(this, std::move(connection_cache.back()));
+static void CloseConnectionsOutsideLock(vector<shared_ptr<ODBCConnection>> &expired) {
+	for (auto &conn : expired) {
+		if (conn) {
+			conn->Close();
+		}
+	}
+	expired.clear();
+}
+
+ODBCPoolConnection ODBCConnectionPool::GetConnectionInternal(vector<shared_ptr<ODBCConnection>> &expired) {
+	const auto now = std::chrono::steady_clock::now();
+	// check if we have any fresh cached connections left
+	while (!connection_cache.empty()) {
+		auto entry = std::move(connection_cache.back());
 		connection_cache.pop_back();
-		return connection;
+		if (!entry.connection || !entry.connection->IsOpen() || entry.connection->IsBroken() ||
+		    now - entry.last_used >= std::chrono::seconds(DEFAULT_IDLE_TIMEOUT_SECONDS)) {
+			if (entry.connection) {
+				expired.push_back(std::move(entry.connection));
+			}
+			continue;
+		}
+		active_connections++;
+		return ODBCPoolConnection(this, std::move(entry.connection));
 	}
 
-	// no cached connections left but there is space to open a new one - open it
+	// no fresh cached connections left - caller must close expired entries
+	// outside connection_lock; open a new connection now.
 	ODBCTypeConfig type_config;
 	auto connection = ODBCConnection::Open(type_config, odbc_catalog.connection_string);
 	active_connections++;
@@ -62,17 +80,28 @@ ODBCPoolConnection ODBCConnectionPool::GetConnectionInternal() {
 }
 
 ODBCPoolConnection ODBCConnectionPool::ForceGetConnection() {
-	lock_guard<mutex> l(connection_lock);
-	return GetConnectionInternal();
+	vector<shared_ptr<ODBCConnection>> expired;
+	ODBCPoolConnection result;
+	{
+		lock_guard<mutex> l(connection_lock);
+		result = GetConnectionInternal(expired);
+	}
+	CloseConnectionsOutsideLock(expired);
+	return result;
 }
 
 bool ODBCConnectionPool::TryGetConnection(ODBCPoolConnection &connection) {
-	lock_guard<mutex> l(connection_lock);
-	if (active_connections >= maximum_connections) {
-		return false;
+	vector<shared_ptr<ODBCConnection>> expired;
+	bool acquired = false;
+	{
+		lock_guard<mutex> l(connection_lock);
+		if (active_connections < maximum_connections) {
+			connection = GetConnectionInternal(expired);
+			acquired = true;
+		}
 	}
-	connection = GetConnectionInternal();
-	return true;
+	CloseConnectionsOutsideLock(expired);
+	return acquired;
 }
 
 void ODBCConnectionPool::ODBCSetConnectionCache(ClientContext &context, SetScope scope, Value &parameter) {
@@ -93,13 +122,14 @@ ODBCPoolConnection ODBCConnectionPool::GetConnection() {
 }
 
 void ODBCConnectionPool::SeedConnection(shared_ptr<ODBCConnection> connection) {
-	if (!connection || !connection->IsOpen() || !odbc_use_connection_cache.load(std::memory_order_relaxed)) {
+	if (!connection || !connection->IsOpen() || connection->IsBroken() ||
+	    !odbc_use_connection_cache.load(std::memory_order_relaxed)) {
 		return;
 	}
 	lock_guard<mutex> l(connection_lock);
 	if (active_connections < maximum_connections &&
 	    active_connections + connection_cache.size() < maximum_connections) {
-		connection_cache.push_back(std::move(connection));
+		connection_cache.push_back(CachedODBCConnection {std::move(connection), std::chrono::steady_clock::now()});
 	}
 }
 
@@ -112,11 +142,14 @@ void ODBCConnectionPool::ReturnConnection(shared_ptr<ODBCConnection> connection)
 		}
 		active_connections--;
 		if (active_connections < maximum_connections && connection && connection->IsOpen() &&
-		    odbc_use_connection_cache.load(std::memory_order_relaxed)) {
+		    !connection->IsBroken() && odbc_use_connection_cache.load(std::memory_order_relaxed)) {
 			should_reset = true;
 		}
 	}
 	if (!should_reset) {
+		if (connection) {
+			connection->Close();
+		}
 		return;
 	}
 	try {
@@ -127,24 +160,33 @@ void ODBCConnectionPool::ReturnConnection(shared_ptr<ODBCConnection> connection)
 	}
 	lock_guard<mutex> l(connection_lock);
 	if (active_connections < maximum_connections && active_connections + connection_cache.size() < maximum_connections &&
-	    odbc_use_connection_cache.load(std::memory_order_relaxed) && connection->IsOpen()) {
-		connection_cache.push_back(std::move(connection));
+	    odbc_use_connection_cache.load(std::memory_order_relaxed) && connection->IsOpen() && !connection->IsBroken()) {
+		connection_cache.push_back(CachedODBCConnection {std::move(connection), std::chrono::steady_clock::now()});
+	} else {
+		connection->Close();
 	}
 }
 
 void ODBCConnectionPool::SetMaximumConnections(idx_t new_max) {
-	lock_guard<mutex> l(connection_lock);
-	if (new_max < maximum_connections) {
-		// potentially close connections
-		// note that we can only close connections in the connection cache
-		// we will have to wait for connections to be returned
-		auto total_open_connections = active_connections + connection_cache.size();
-		while (!connection_cache.empty() && total_open_connections > new_max) {
-			total_open_connections--;
-			connection_cache.pop_back();
+	vector<shared_ptr<ODBCConnection>> evicted;
+	{
+		lock_guard<mutex> l(connection_lock);
+		if (new_max < maximum_connections) {
+			// potentially close connections
+			// note that we can only close connections in the connection cache
+			// we will have to wait for connections to be returned
+			auto total_open_connections = active_connections + connection_cache.size();
+			while (!connection_cache.empty() && total_open_connections > new_max) {
+				total_open_connections--;
+				if (connection_cache.back().connection) {
+					evicted.push_back(std::move(connection_cache.back().connection));
+				}
+				connection_cache.pop_back();
+			}
 		}
+		maximum_connections = new_max;
 	}
-	maximum_connections = new_max;
+	CloseConnectionsOutsideLock(evicted);
 }
 
 } // namespace duckdb

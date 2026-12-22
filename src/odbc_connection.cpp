@@ -84,8 +84,31 @@ shared_ptr<ODBCConnection> ODBCConnection::Open(ODBCTypeConfig type_config, cons
 	return conn;
 }
 
+static bool IsTransportDisconnectError(SQLSMALLINT kind, SQLHANDLE handle) {
+	if (!handle) {
+		return false;
+	}
+	auto source = ReadGuardedODBCSourceError(kind, handle, "oracle");
+	if (source.state.size() >= 2 && source.state[0] == '0' && source.state[1] == '8') {
+		return true;
+	}
+	static const char *const kDisconnectCodes[] = {"3113", "3114", "3135", "12170", "12535", "12537", "12541", "12545"};
+	for (const char *code : kDisconnectCodes) {
+		if (source.code == code) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void ODBCConnection::ResetSessionTemporalSettings() {
-	Execute(ORACLE_SESSION_TEMPORAL_SQL);
+	try {
+		QueryInternal(ORACLE_SESSION_TEMPORAL_SQL, vector<Value>(), ODBCResultStreaming::FORCE_MATERIALIZATION,
+		              ODBCConnectorInterface::BASIC, 10, nullptr, nullptr);
+	} catch (...) {
+		MarkBroken();
+		throw;
+	}
 }
 
 idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
@@ -109,11 +132,21 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 
 		try {
 			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline);
+			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+				MarkBroken();
+			}
 			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 			retcode = OracleODBCExecDirectUTF8(hstmt, query);
 			if (!SQL_SUCCEEDED(retcode)) {
+				if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut() ||
+				    IsTransportDisconnectError(SQL_HANDLE_STMT, hstmt)) {
+					MarkBroken();
+				}
 				cancel_guard.ThrowIfInterrupted();
 				ThrowQueryODBCError(SQL_HANDLE_STMT, hstmt, GetConn(), "source_execute", query);
+			}
+			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+				MarkBroken();
 			}
 			cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 		} catch (const std::exception &) {
@@ -133,6 +166,9 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// both timeout_seconds and ClientContext::IsInterrupted() cancel safely via
 	// SQLCancelHandle.
 	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline);
+	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+		MarkBroken();
+	}
 	cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 
 	if (params.empty()) {
@@ -147,9 +183,16 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		retcode = OracleODBCPrepareUTF8(stmt, query);
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut() ||
+		    IsTransportDisconnectError(SQL_HANDLE_STMT, stmt)) {
+			MarkBroken();
+		}
 		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), params.empty() ? "source_execute" : "source_prepare",
 		                    query);
+	}
+	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+		MarkBroken();
 	}
 	cancel_guard.ThrowIfInterruptedOrTimedOut(params.empty() ? "source_execute" : "source_prepare");
 
@@ -216,8 +259,15 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		retcode = SQLExecute(stmt);
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut() ||
+		    IsTransportDisconnectError(SQL_HANDLE_STMT, stmt)) {
+			MarkBroken();
+		}
 		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query);
+	}
+	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+		MarkBroken();
 	}
 	cancel_guard.ThrowIfInterruptedOrTimedOut("source_execute");
 
@@ -335,6 +385,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 	SQLINTEGER conn_attr = SQL_CD_FALSE;
 	SQLRETURN status_ret = SQLGetConnectAttr(hdbc, SQL_ATTR_CONNECTION_DEAD, &conn_attr, 0, nullptr);
 	if (SQL_SUCCEEDED(status_ret) && conn_attr == SQL_CD_TRUE) {
+		MarkBroken();
 		ReleaseConnection();
 		throw IOException("ODBC connection is dead for query \"%s\"\n", query.c_str());
 	}
@@ -503,52 +554,80 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 		SQLRETURN retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
 		statement.reset(hstmt);
 		if (!SQL_SUCCEEDED(retcode)) {
+			if (IsTransportDisconnectError(SQL_HANDLE_DBC, hdbc)) {
+				MarkBroken();
+			}
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query);
 		}
 		const bool has_deadline = timeout_seconds > 0;
 		const auto deadline = has_deadline
 		                          ? (std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds))
 		                          : std::chrono::steady_clock::time_point {};
-		ODBCStatementCancelGuard cancel_guard(context, statement.get(), has_deadline, deadline);
-		cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
-		retcode = OracleODBCPrepareUTF8(statement.get(), query);
-		if (!SQL_SUCCEEDED(retcode)) {
-			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
-		}
-		SQLSMALLINT num_cols = 0;
-		retcode = SQLNumResultCols(statement.get(), &num_cols);
-		if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
-			fallback_zero_row = true;
-		} else {
-			for (SQLSMALLINT i = 0; i < num_cols; i++) {
-				vector<SQLWCHAR> col_name(256);
-				SQLCHAR type_name_buf[256] = {};
-				SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
-				SQLULEN column_size = 0;
-				SQLLEN unused_attr = 0;
-				retcode = SQLDescribeColW(statement.get(), i + 1, col_name.data(),
-				                          static_cast<SQLSMALLINT>(col_name.size()), &name_len, &data_type,
-				                          &column_size, &decimal_digits, &nullable);
-				if (SQL_SUCCEEDED(retcode) && name_len >= static_cast<SQLSMALLINT>(col_name.size()) &&
-				    name_len < SHRT_MAX) {
-					col_name.resize(static_cast<size_t>(name_len) + 1);
+		{
+			// Ensure cancel_guard drains any in-flight SQLCancelHandle before
+			// statement.reset() frees the ODBC statement handle.
+			ODBCStatementCancelGuard cancel_guard(context, statement.get(), has_deadline, deadline);
+			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+				MarkBroken();
+			}
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
+			retcode = OracleODBCPrepareUTF8(statement.get(), query);
+			if (!SQL_SUCCEEDED(retcode)) {
+				if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut() ||
+				    IsTransportDisconnectError(SQL_HANDLE_STMT, statement.get())) {
+					MarkBroken();
+				}
+				cancel_guard.ThrowIfInterrupted();
+				ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
+			}
+			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+				MarkBroken();
+			}
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
+			SQLSMALLINT num_cols = 0;
+			retcode = SQLNumResultCols(statement.get(), &num_cols);
+			if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
+				fallback_zero_row = true;
+			} else {
+				for (SQLSMALLINT i = 0; i < num_cols; i++) {
+					if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+						MarkBroken();
+					}
+					cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
+					vector<SQLWCHAR> col_name(256);
+					SQLCHAR type_name_buf[256] = {};
+					SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
+					SQLULEN column_size = 0;
+					SQLLEN unused_attr = 0;
 					retcode = SQLDescribeColW(statement.get(), i + 1, col_name.data(),
 					                          static_cast<SQLSMALLINT>(col_name.size()), &name_len, &data_type,
 					                          &column_size, &decimal_digits, &nullable);
+					if (SQL_SUCCEEDED(retcode) && name_len >= static_cast<SQLSMALLINT>(col_name.size()) &&
+					    name_len < SHRT_MAX) {
+						col_name.resize(static_cast<size_t>(name_len) + 1);
+						retcode = SQLDescribeColW(statement.get(), i + 1, col_name.data(),
+						                          static_cast<SQLSMALLINT>(col_name.size()), &name_len, &data_type,
+						                          &column_size, &decimal_digits, &nullable);
+					}
+					if (!SQL_SUCCEEDED(retcode)) {
+						if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut() ||
+						    IsTransportDisconnectError(SQL_HANDLE_STMT, statement.get())) {
+							MarkBroken();
+						}
+						cancel_guard.ThrowIfInterrupted();
+						ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
+					}
+					string type_name;
+					if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
+					                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
+					    type_name_len > 0) {
+						type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
+					}
+					names.push_back(
+					    UTF16UnitsToUTF8Oracle(col_name.data(), name_len > 0 ? static_cast<size_t>(name_len) : 0));
+					types.push_back(
+					    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 				}
-				if (!SQL_SUCCEEDED(retcode)) {
-					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
-				}
-				string type_name;
-				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
-				                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
-				    type_name_len > 0) {
-					type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
-				}
-				names.push_back(UTF16UnitsToUTF8Oracle(col_name.data(), name_len > 0 ? static_cast<size_t>(name_len) : 0));
-				types.push_back(
-				    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 			}
 		}
 		statement.reset();
@@ -593,7 +672,7 @@ void ODBCConnection::Close() {
 }
 
 bool ODBCConnection::CheckConnectionHealth() {
-	if (!IsOpen()) {
+	if (!IsOpen() || IsBroken()) {
 		return false;
 	}
 
@@ -606,7 +685,11 @@ bool ODBCConnection::CheckConnectionHealth() {
 		return true;
 	}
 
-	return (conn_attr == SQL_CD_FALSE);
+	if (conn_attr != SQL_CD_FALSE) {
+		MarkBroken();
+		return false;
+	}
+	return true;
 }
 
 void ODBCConnection::DebugSetPrintQueries(bool print) {

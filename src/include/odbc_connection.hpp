@@ -140,6 +140,12 @@ public:
 	static bool DebugPrintQueries();
 
 	bool CheckConnectionHealth();
+	void MarkBroken() noexcept {
+		broken.store(true, std::memory_order_release);
+	}
+	bool IsBroken() const noexcept {
+		return broken.load(std::memory_order_acquire);
+	}
 	void ReleaseConnection();
 	void ResetSessionTemporalSettings();
 
@@ -153,6 +159,7 @@ private:
 
 	std::recursive_mutex query_lock;
 	std::atomic<bool> connection_busy {false};
+	std::atomic<bool> broken {false};
 	shared_ptr<OwnedODBCConnection> connection;
 	string dsn;
 	ODBCTypeConfig type_config;

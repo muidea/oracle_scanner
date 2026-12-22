@@ -203,6 +203,35 @@ int main() {
 	RequireConversionError([&] { ODBCParameter p("q", Value::TIMESTAMP(timestamp_t::infinity())); },
 	                       "infinity TIMESTAMP param must throw");
 
-	std::cout << "PASS: oracle temporal session TZ, TSLTZ mapping, SYYYY BC conversion, fallback, and params\n";
+	// 7. Oracle DBQ normalization and connection string escaping
+	{
+		const string want_desc =
+		    "(DESCRIPTION=(ENABLE=BROKEN)(TRANSPORT_CONNECT_TIMEOUT=10)(CONNECT_TIMEOUT=10)"
+		    "(RECV_TIMEOUT=125)(SEND_TIMEOUT=30)(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.235.50)(PORT=1521))"
+		    "(CONNECT_DATA=(SERVICE_NAME=orcl)))";
+		Require(ODBCUtils::NormalizeOracleDBQ("//192.168.235.50:1521/orcl") == want_desc,
+		        "plain Easy Connect DBQ must expand with ENABLE=BROKEN and timeouts");
+		auto built = ODBCUtils::BuildConnectionString(
+		    "DRIVER=OracleODBC;DBQ=//192.168.235.50:1521/orcl;UID=u;PWD=p;");
+		Require(built.find("DBQ={" + want_desc + "};") != string::npos,
+		        "BuildConnectionString must brace-escape DBQ containing '='");
+		const string want_v6 =
+		    "(DESCRIPTION=(ENABLE=BROKEN)(TRANSPORT_CONNECT_TIMEOUT=10)(CONNECT_TIMEOUT=10)"
+		    "(RECV_TIMEOUT=125)(SEND_TIMEOUT=30)(ADDRESS=(PROTOCOL=TCP)(HOST=fe80::1)(PORT=1521))"
+		    "(CONNECT_DATA=(SERVICE_NAME=orcl)))";
+		Require(ODBCUtils::NormalizeOracleDBQ("//[fe80::1]:1521/orcl") == want_v6,
+		        "IPv6 Easy Connect DBQ must unbracket HOST");
+		const string custom_tns = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SID=orcl)))";
+		Require(ODBCUtils::NormalizeOracleDBQ(custom_tns) == custom_tns,
+		        "existing TNS descriptor must pass through unchanged");
+		const string ec_plus = "//192.168.235.50:1521/orcl?recv_timeout=30";
+		Require(ODBCUtils::NormalizeOracleDBQ(ec_plus) == ec_plus,
+		        "Easy Connect Plus URL with options must pass through unchanged");
+		const string alias = "ORCL_ALIAS";
+		Require(ODBCUtils::NormalizeOracleDBQ(alias) == alias,
+		        "plain TNS alias must pass through unchanged");
+	}
+
+	std::cout << "PASS: oracle temporal session TZ, TSLTZ mapping, SYYYY BC conversion, fallback, params, and DBQ\n";
 	return 0;
 }

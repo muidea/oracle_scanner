@@ -242,7 +242,7 @@ public:
 			throw InterruptException();
 		}
 		if (WasTimedOut()) {
-			throw IOException("ODBC query timed out during %s", stage);
+			throw Exception(ExceptionType::INTERRUPT, std::string("ODBC query timed out during ") + (stage ? stage : "unknown"));
 		}
 	}
 

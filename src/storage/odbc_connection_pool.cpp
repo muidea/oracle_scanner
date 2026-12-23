@@ -2,9 +2,103 @@
 #include "storage/odbc_catalog.hpp"
 
 #include <atomic>
+#include <deque>
+#include <thread>
 
 namespace duckdb {
 static std::atomic<bool> odbc_use_connection_cache {true};
+
+// Bounded asynchronous closer so expired/broken Oracle ODBC connections never
+// block foreground query/DESCRIBE threads on SQLDisconnect over dead sockets.
+// Intentionally leaked singleton so process exit never races with detached workers.
+class ODBCAsyncConnectionCloser {
+public:
+	static ODBCAsyncConnectionCloser &Instance() {
+		static auto *instance = new ODBCAsyncConnectionCloser();
+		return *instance;
+	}
+
+	void Enqueue(shared_ptr<ODBCConnection> conn) {
+		if (!conn || !conn->IsOpen()) {
+			return;
+		}
+		bool spawn = false;
+		{
+			lock_guard<mutex> l(mu);
+			queue.push_back(std::move(conn));
+			if (active_workers < MAX_WORKERS) {
+				active_workers++;
+				spawn = true;
+			}
+		}
+		if (spawn) {
+			try {
+				std::thread([this] { Drain(); }).detach();
+			} catch (...) {
+				// Fallback only if thread creation fails under extreme OS pressure.
+				Drain();
+			}
+		}
+	}
+
+	void EnqueueAll(vector<shared_ptr<ODBCConnection>> &conns) {
+		if (conns.empty()) {
+			return;
+		}
+		int to_spawn = 0;
+		{
+			lock_guard<mutex> l(mu);
+			for (auto &conn : conns) {
+				if (conn && conn->IsOpen()) {
+					queue.push_back(std::move(conn));
+				}
+			}
+			while (active_workers < MAX_WORKERS && static_cast<size_t>(active_workers) < queue.size()) {
+				active_workers++;
+				to_spawn++;
+			}
+		}
+		conns.clear();
+		for (int i = 0; i < to_spawn; i++) {
+			try {
+				std::thread([this] { Drain(); }).detach();
+			} catch (...) {
+				int unspawned = to_spawn - 1 - i;
+				if (unspawned > 0) {
+					lock_guard<mutex> l(mu);
+					active_workers -= unspawned;
+				}
+				Drain();
+				break;
+			}
+		}
+	}
+
+private:
+	static constexpr int MAX_WORKERS = 8;
+
+	void Drain() {
+		while (true) {
+			shared_ptr<ODBCConnection> conn;
+			{
+				lock_guard<mutex> l(mu);
+				if (queue.empty()) {
+					active_workers--;
+					return;
+				}
+				conn = std::move(queue.front());
+				queue.pop_front();
+			}
+			if (conn) {
+				conn->Close();
+			}
+		}
+	}
+
+	mutex mu;
+	std::deque<shared_ptr<ODBCConnection>> queue;
+	int active_workers = 0;
+};
 
 ODBCPoolConnection::ODBCPoolConnection() : pool(nullptr) {
 }
@@ -45,13 +139,12 @@ ODBCConnectionPool::ODBCConnectionPool(ODBCCatalog &odbc_catalog, idx_t maximum_
     : odbc_catalog(odbc_catalog), active_connections(0), maximum_connections(maximum_connections_p) {
 }
 
-static void CloseConnectionsOutsideLock(vector<shared_ptr<ODBCConnection>> &expired) {
-	for (auto &conn : expired) {
-		if (conn) {
-			conn->Close();
-		}
-	}
-	expired.clear();
+static void CloseConnectionsAsync(vector<shared_ptr<ODBCConnection>> &expired) {
+	ODBCAsyncConnectionCloser::Instance().EnqueueAll(expired);
+}
+
+static void CloseConnectionAsync(shared_ptr<ODBCConnection> connection) {
+	ODBCAsyncConnectionCloser::Instance().Enqueue(std::move(connection));
 }
 
 ODBCPoolConnection ODBCConnectionPool::GetConnectionInternal(vector<shared_ptr<ODBCConnection>> &expired) {
@@ -86,7 +179,7 @@ ODBCPoolConnection ODBCConnectionPool::ForceGetConnection() {
 		lock_guard<mutex> l(connection_lock);
 		result = GetConnectionInternal(expired);
 	}
-	CloseConnectionsOutsideLock(expired);
+	CloseConnectionsAsync(expired);
 	return result;
 }
 
@@ -100,7 +193,7 @@ bool ODBCConnectionPool::TryGetConnection(ODBCPoolConnection &connection) {
 			acquired = true;
 		}
 	}
-	CloseConnectionsOutsideLock(expired);
+	CloseConnectionsAsync(expired);
 	return acquired;
 }
 
@@ -148,22 +241,28 @@ void ODBCConnectionPool::ReturnConnection(shared_ptr<ODBCConnection> connection)
 	}
 	if (!should_reset) {
 		if (connection) {
-			connection->Close();
+			CloseConnectionAsync(std::move(connection));
 		}
 		return;
 	}
 	try {
 		connection->ResetSessionTemporalSettings();
 	} catch (...) {
-		connection->Close();
+		CloseConnectionAsync(std::move(connection));
 		return;
 	}
-	lock_guard<mutex> l(connection_lock);
-	if (active_connections < maximum_connections && active_connections + connection_cache.size() < maximum_connections &&
-	    odbc_use_connection_cache.load(std::memory_order_relaxed) && connection->IsOpen() && !connection->IsBroken()) {
-		connection_cache.push_back(CachedODBCConnection {std::move(connection), std::chrono::steady_clock::now()});
-	} else {
-		connection->Close();
+	bool cache_full = false;
+	{
+		lock_guard<mutex> l(connection_lock);
+		if (active_connections < maximum_connections && active_connections + connection_cache.size() < maximum_connections &&
+		    odbc_use_connection_cache.load(std::memory_order_relaxed) && connection->IsOpen() && !connection->IsBroken()) {
+			connection_cache.push_back(CachedODBCConnection {std::move(connection), std::chrono::steady_clock::now()});
+		} else {
+			cache_full = true;
+		}
+	}
+	if (cache_full) {
+		CloseConnectionAsync(std::move(connection));
 	}
 }
 
@@ -186,7 +285,7 @@ void ODBCConnectionPool::SetMaximumConnections(idx_t new_max) {
 		}
 		maximum_connections = new_max;
 	}
-	CloseConnectionsOutsideLock(evicted);
+	CloseConnectionsAsync(evicted);
 }
 
 } // namespace duckdb

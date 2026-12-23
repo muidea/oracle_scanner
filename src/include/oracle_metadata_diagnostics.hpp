@@ -12,8 +12,21 @@
 #include "duckdb/common/string_util.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 namespace duckdb {
+
+inline bool OracleMetadataNativePhaseLoggingEnabled() noexcept {
+	static const bool enabled = []() {
+		const char *val = std::getenv("FQE_ORACLE_METADATA_NATIVE_PHASE_LOG");
+		if (!val) {
+			return false;
+		}
+		auto lower = StringUtil::Lower(string(val));
+		return lower == "1" || lower == "true";
+	}();
+	return enabled;
+}
 
 struct OracleMetadataPhases {
 	// Bind can run during Prepare with no active query. Optional diagnostics
@@ -46,6 +59,9 @@ struct OracleMetadataPhases {
 		}
 	}
 	~OracleMetadataPhases() noexcept {
+		if (!OracleMetadataNativePhaseLoggingEnabled()) {
+			return;
+		}
 		try {
 			auto elapsed =
 			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)

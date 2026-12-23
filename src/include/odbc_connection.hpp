@@ -35,15 +35,17 @@ struct OwnedODBCConnection {
 	}
 	~OwnedODBCConnection() {
 		if (connection) {
-			// A SQL-text COMMIT/ROLLBACK does not finish the ODBC driver's
-			// manual transaction state. SQLDisconnect can then return 25000,
-			// leaving both the native handle and the Oracle session alive.
-			// End that state through ODBC before disconnecting. Cleanup must
-			// only roll back; it must never commit an uncertain operation.
-			SQLULEN autocommit = SQL_AUTOCOMMIT_OFF;
-			auto mode = SQLGetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT, &autocommit, sizeof(autocommit), nullptr);
-			if (!SQL_SUCCEEDED(mode) || autocommit == SQL_AUTOCOMMIT_OFF) {
-				SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK);
+			if (!broken.load(std::memory_order_acquire)) {
+				// A SQL-text COMMIT/ROLLBACK does not finish the ODBC driver's
+				// manual transaction state. SQLDisconnect can then return 25000,
+				// leaving both the native handle and the Oracle session alive.
+				// End that state through ODBC before disconnecting. Cleanup must
+				// only roll back; it must never commit an uncertain operation.
+				SQLULEN autocommit = SQL_AUTOCOMMIT_OFF;
+				auto mode = SQLGetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT, &autocommit, sizeof(autocommit), nullptr);
+				if (!SQL_SUCCEEDED(mode) || autocommit == SQL_AUTOCOMMIT_OFF) {
+					SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK);
+				}
 			}
 			SQLDisconnect(connection);
 			SQLFreeHandle(SQL_HANDLE_DBC, connection);
@@ -60,6 +62,7 @@ struct OwnedODBCConnection {
 	// Process-local transport identity, not an Oracle SID or credential.
 	uint64_t diagnostic_id;
 	std::atomic<uint64_t> query_sequence {0};
+	std::atomic<bool> broken {false};
 };
 
 // Optional statement-local diagnostics; never a shared cache or connection state.
@@ -142,6 +145,9 @@ public:
 	bool CheckConnectionHealth();
 	void MarkBroken() noexcept {
 		broken.store(true, std::memory_order_release);
+		if (connection) {
+			connection->broken.store(true, std::memory_order_release);
+		}
 	}
 	bool IsBroken() const noexcept {
 		return broken.load(std::memory_order_acquire);

@@ -127,7 +127,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		SQLHSTMT hstmt = SQL_NULL_HSTMT;
 		retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query, "oracle");
 		}
 
 		try {
@@ -143,7 +143,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 					MarkBroken();
 				}
 				cancel_guard.ThrowIfInterrupted();
-				ThrowQueryODBCError(SQL_HANDLE_STMT, hstmt, GetConn(), "source_execute", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, hstmt, GetConn(), "source_execute", query, "oracle");
 			}
 			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 				MarkBroken();
@@ -189,7 +189,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), params.empty() ? "source_execute" : "source_prepare",
-		                    query);
+		                    query, "oracle");
 	}
 	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 		MarkBroken();
@@ -222,7 +222,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 		if (!SQL_SUCCEEDED(retcode)) {
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query, "oracle");
 		}
 
 		if (param_count != params.size()) {
@@ -247,7 +247,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			}
 			if (!SQL_SUCCEEDED(bind_ret)) {
 				cancel_guard.ThrowIfInterrupted();
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query, "oracle");
 			}
 		}
 	}
@@ -264,7 +264,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			MarkBroken();
 		}
 		cancel_guard.ThrowIfInterrupted();
-		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query);
+		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query, "oracle");
 	}
 	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 		MarkBroken();
@@ -419,7 +419,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 	if (!SQL_SUCCEEDED(retcode)) {
 		// 释放连接忙状态
 		ReleaseConnection();
-		ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
+		ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query, "oracle");
 	}
 
 	idx_t affected_rows = 0;
@@ -557,7 +557,7 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 			if (IsTransportDisconnectError(SQL_HANDLE_DBC, hdbc)) {
 				MarkBroken();
 			}
-			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query, "oracle");
 		}
 		const bool has_deadline = timeout_seconds > 0;
 		const auto deadline = has_deadline
@@ -578,7 +578,7 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 					MarkBroken();
 				}
 				cancel_guard.ThrowIfInterrupted();
-				ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, "oracle");
 			}
 			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 				MarkBroken();
@@ -615,7 +615,7 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 							MarkBroken();
 						}
 						cancel_guard.ThrowIfInterrupted();
-						ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
+						ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, "oracle");
 					}
 					string type_name;
 					if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,

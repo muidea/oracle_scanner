@@ -121,7 +121,7 @@ string EscapeODBCConnectionValue(const string &value) {
 		return value;
 	}
 	bool has_outer_space = StringUtil::CharacterIsSpace(value.front()) || StringUtil::CharacterIsSpace(value.back());
-	if (!has_outer_space && value.find_first_of(";{}=") == string::npos) {
+	if (!has_outer_space && value.find_first_of(";{}") == string::npos) {
 		return value;
 	}
 	string result = "{";
@@ -486,7 +486,7 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env) {
 	}
 
 	if (!SQL_SUCCEEDED(ret)) {
-		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "");
+		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "oracle");
 		SQLFreeHandle(SQL_HANDLE_DBC, dbc);
 		SQLFreeHandle(SQL_HANDLE_ENV, env);
 		if (!source.message.empty())

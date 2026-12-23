@@ -213,8 +213,16 @@ int main() {
 		        "plain Easy Connect DBQ must expand with ENABLE=BROKEN and timeouts");
 		auto built = ODBCUtils::BuildConnectionString(
 		    "DRIVER=OracleODBC;DBQ=//192.168.235.50:1521/orcl;UID=u;PWD=p;");
-		Require(built.find("DBQ={" + want_desc + "};") != string::npos,
-		        "BuildConnectionString must brace-escape DBQ containing '='");
+		Require(built.find("DBQ=" + want_desc + ";") != string::npos,
+		        "BuildConnectionString must not brace-escape DBQ containing '='");
+		auto built_special = ODBCUtils::BuildConnectionString(
+		    "DRIVER=OracleODBC;DBQ=//192.168.235.50:1521/orcl;UID=u;PWD={a;b}}c };");
+		Require(built_special.find("PWD={a;b}}c };") != string::npos,
+		        "BuildConnectionString must brace-escape values containing ';', '{', '}', or outer spaces");
+		auto built_space = ODBCUtils::BuildConnectionString(
+		    "DRIVER=OracleODBC;DBQ=//192.168.235.50:1521/orcl;UID=u;PWD={ lead };");
+		Require(built_space.find("PWD={ lead };") != string::npos,
+		        "BuildConnectionString must brace-escape values with outer spaces");
 		const string want_v6 =
 		    "(DESCRIPTION=(ENABLE=BROKEN)(TRANSPORT_CONNECT_TIMEOUT=10)(CONNECT_TIMEOUT=10)"
 		    "(RECV_TIMEOUT=125)(SEND_TIMEOUT=30)(ADDRESS=(PROTOCOL=TCP)(HOST=fe80::1)(PORT=1521))"

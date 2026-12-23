@@ -141,7 +141,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 	SQLRETURN retcode = SQLNumResultCols(stmt, &num_cols);
 
 	if (!SQL_SUCCEEDED(retcode)) {
-		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, "oracle");
 	}
 	if (num_cols == 0) {
 		return fields;
@@ -167,7 +167,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 		}
 
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, "oracle");
 		}
 		if (name_len < 0 || static_cast<size_t>(name_len) >= col_name.size()) {
 			throw IOException("Invalid Oracle column name length");
@@ -328,7 +328,7 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 				continue;
 			}
 			if (!SQL_SUCCEEDED(retcode) || retcode == SQL_SUCCESS_WITH_INFO) {
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query, "oracle");
 			}
 			field.bind_length = indicator == SQL_NO_TOTAL ? static_cast<SQLLEN>(field.bind_buffer.size()) : indicator;
 			continue;
@@ -353,7 +353,7 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 			}
 			if (!SQL_SUCCEEDED(retcode)) {
 				dirty = buffer.size();
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query, "oracle");
 			}
 			size_t payload = 0;
 			if (field.c_type == SQL_C_BINARY) {
@@ -619,7 +619,7 @@ void ODBCResult::HandleTruncatedData() {
 				f.bind_length = static_cast<SQLLEN>(total_len);
 			} else {
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-				                    "source_fetch", query);
+				                    "source_fetch", query, "oracle");
 			}
 		} else {
 			// Non-character types: just resize and re-bind for next fetch
@@ -628,7 +628,7 @@ void ODBCResult::HandleTruncatedData() {
 			                         static_cast<SQLLEN>(f.bind_buffer.size()), &f.bind_length);
 			if (!SQL_SUCCEEDED(status)) {
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-				                    "source_bind", query);
+				                    "source_bind", query, "oracle");
 			}
 		}
 	}
@@ -722,7 +722,7 @@ bool ODBCResult::FetchNext() {
 
 	if (retcode == SQL_ERROR) {
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-		                    "source_fetch", query);
+		                    "source_fetch", query, "oracle");
 	}
 
 	if (retcode == SQL_NO_DATA) {

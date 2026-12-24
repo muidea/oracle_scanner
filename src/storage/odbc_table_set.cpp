@@ -52,27 +52,31 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 	// is prohibitively expensive for owners with thousands of objects.
 	auto objects_query = StringUtil::Replace(R"(
 	SELECT
-	    OBJECT_NAME,
-	    OBJECT_TYPE
-	FROM ALL_OBJECTS
-	WHERE OWNER = ${SCHEMA_NAME}
-	  AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
-	  AND OBJECT_NAME NOT LIKE 'BIN$%'
-	ORDER BY OBJECT_NAME
+	    o.OBJECT_NAME,
+	    o.OBJECT_TYPE
+	FROM ALL_OBJECTS o
+	LEFT JOIN ALL_TABLES t
+	  ON t.OWNER = o.OWNER AND t.TABLE_NAME = o.OBJECT_NAME
+	WHERE o.OWNER = ${SCHEMA_NAME}
+	  AND o.OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
+	  AND (o.OBJECT_TYPE <> 'TABLE' OR COALESCE(t.DROPPED, 'NO') = 'NO')
+	ORDER BY o.OBJECT_NAME
 	)",
 	                                         "${SCHEMA_NAME}", ODBCUtils::WriteLiteral(schema.name));
 	auto columns_query = StringUtil::Replace(R"(
 	SELECT
-	    TABLE_NAME,
-	    COLUMN_NAME,
-	    DATA_TYPE,
-	    TO_CHAR(DATA_PRECISION),
-	    TO_CHAR(DATA_SCALE)
-	FROM ALL_TAB_COLUMNS
-	WHERE OWNER = ${SCHEMA_NAME}
-	  AND COLUMN_ID IS NOT NULL
-	  AND TABLE_NAME NOT LIKE 'BIN$%'
-	ORDER BY TABLE_NAME, COLUMN_ID
+	    c.TABLE_NAME,
+	    c.COLUMN_NAME,
+	    c.DATA_TYPE,
+	    TO_CHAR(c.DATA_PRECISION),
+	    TO_CHAR(c.DATA_SCALE)
+	FROM ALL_TAB_COLUMNS c
+	LEFT JOIN ALL_TABLES t
+	  ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME
+	WHERE c.OWNER = ${SCHEMA_NAME}
+	  AND c.COLUMN_ID IS NOT NULL
+	  AND COALESCE(t.DROPPED, 'NO') = 'NO'
+	ORDER BY c.TABLE_NAME, c.COLUMN_ID
 	)",
 	                                         "${SCHEMA_NAME}", ODBCUtils::WriteLiteral(schema.name));
 
@@ -231,7 +235,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 		SQLHSTMT stmt = SQL_NULL_HSTMT;
 		auto retcode = SQLAllocHandle(SQL_HANDLE_STMT, transaction.GetConnection().GetConn(), &stmt);
 		if (!SQL_SUCCEEDED(retcode)) {
-			return 0;
+			throw IOException("Oracle SQLTables failed to allocate statement handle for schema \"%s\"", schema.name);
 		}
 
 		struct StmtGuard {
@@ -260,7 +264,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 			                    (SQLCHAR *)"TABLE,VIEW", SQL_NTS);
 			check_cancel();
 			if (!SQL_SUCCEEDED(retcode)) {
-				return 0;
+				throw IOException("Oracle SQLTables failed for schema \"%s\"", schema.name);
 			}
 
 			SQLCHAR table_name_buffer[1024] = {};

@@ -491,7 +491,9 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env) {
 		SQLFreeHandle(SQL_HANDLE_ENV, env);
 		if (!source.message.empty())
 			throw GuardedODBCConnectionFailure(std::move(source));
-		throw IOException("ODBC connection failed without a source diagnostic");
+		throw IOException("%s", QueryScannerMessage("oracle", "source_diagnostic_unavailable",
+		                                            "ODBC connection failed without a source diagnostic",
+		                                            "source_connect"));
 	}
 	// This is a driver-level safeguard in addition to the read-only DuckDB catalog.
 	SQLSetConnectAttr(dbc, SQL_ATTR_ACCESS_MODE, (SQLPOINTER)SQL_MODE_READ_ONLY, 0);

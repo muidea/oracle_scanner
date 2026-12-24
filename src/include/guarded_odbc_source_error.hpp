@@ -147,7 +147,10 @@ inline GuardedODBCSourceError ReadGuardedODBCSourceError(SQLSMALLINT kind, SQLHA
 class GuardedODBCConnectionFailure : public IOException {
 public:
 	explicit GuardedODBCConnectionFailure(GuardedODBCSourceError diagnostic_p)
-	    : IOException("%s", QuerySourceMessage(diagnostic_p.JSON(), diagnostic_p.message, "source_connect")),
+	    : IOException("%s", QuerySourceMessage(
+	                            diagnostic_p.state.empty() || diagnostic_p.state == "00000" ? "" : diagnostic_p.JSON(),
+	                            diagnostic_p.message, "source_connect", "",
+	                            diagnostic_p.product.empty() ? "oracle" : diagnostic_p.product)),
 	      diagnostic(std::move(diagnostic_p)) {
 	}
 	GuardedODBCSourceError diagnostic;

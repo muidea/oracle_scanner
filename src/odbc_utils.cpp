@@ -169,7 +169,7 @@ string CreateTemporaryODBCIni(const ODBCConnectionParameters &config, string &ds
 		WriteODBCIniValue(file, "Database", config.database);
 	}
 	if (!config.dbq.empty()) {
-		WriteODBCIniValue(file, "DBQ", config.dbq);
+		WriteODBCIniValue(file, "DBQ", ODBCUtils::NormalizeOracleDBQ(config.dbq));
 	}
 	for (auto &extra : config.extra_params) {
 		auto separator = extra.find('=');
@@ -319,6 +319,70 @@ std::tuple<ODBCConnectionParameters, unordered_set<string>> ODBCUtils::ParseConn
 	return std::make_tuple(result, set_options);
 }
 
+string ODBCUtils::NormalizeOracleDBQ(const string &dbq) {
+	string trimmed = dbq;
+	StringUtil::Trim(trimmed);
+	// Only expand plain Easy Connect `//host:port/service`. Leave TNS
+	// descriptors, aliases, and Easy Connect Plus URLs with options untouched.
+	if (trimmed.size() < 5 || trimmed[0] != '/' || trimmed[1] != '/') {
+		return dbq;
+	}
+	const string authority_and_service = trimmed.substr(2);
+	const auto slash = authority_and_service.find('/');
+	if (slash == string::npos || slash == 0 || slash + 1 >= authority_and_service.size()) {
+		return dbq;
+	}
+	const string authority = authority_and_service.substr(0, slash);
+	const string service = authority_and_service.substr(slash + 1);
+	if (service.empty() || service.find_first_of("/?:()=;") != string::npos) {
+		return dbq;
+	}
+	for (auto ch : service) {
+		if (StringUtil::CharacterIsSpace(ch) || static_cast<unsigned char>(ch) < 32) {
+			return dbq;
+		}
+	}
+	string host;
+	string port_str;
+	if (authority.front() == '[') {
+		const auto close_bracket = authority.find(']');
+		if (close_bracket == string::npos || close_bracket <= 1 || close_bracket + 2 >= authority.size() ||
+		    authority[close_bracket + 1] != ':') {
+			return dbq;
+		}
+		host = authority.substr(1, close_bracket - 1);
+		port_str = authority.substr(close_bracket + 2);
+	} else {
+		const auto colon = authority.rfind(':');
+		if (colon == string::npos || colon == 0 || colon + 1 >= authority.size()) {
+			return dbq;
+		}
+		if (authority.find(':') != colon) {
+			return dbq;
+		}
+		host = authority.substr(0, colon);
+		port_str = authority.substr(colon + 1);
+	}
+	if (host.empty() || host.find_first_of("()=;/?[]") != string::npos) {
+		return dbq;
+	}
+	for (auto ch : host) {
+		if (StringUtil::CharacterIsSpace(ch) || static_cast<unsigned char>(ch) < 32) {
+			return dbq;
+		}
+	}
+	if (port_str.empty() || port_str.size() > 5 || port_str.find_first_not_of("0123456789") != string::npos) {
+		return dbq;
+	}
+	const int port_val = std::stoi(port_str);
+	if (port_val < 1 || port_val > 65535) {
+		return dbq;
+	}
+	return "(DESCRIPTION=(ENABLE=BROKEN)(TRANSPORT_CONNECT_TIMEOUT=10)(CONNECT_TIMEOUT=10)"
+	       "(RECV_TIMEOUT=125)(SEND_TIMEOUT=30)(ADDRESS=(PROTOCOL=TCP)(HOST=" +
+	       host + ")(PORT=" + port_str + "))(CONNECT_DATA=(SERVICE_NAME=" + service + ")))";
+}
+
 string ODBCUtils::BuildConnectionString(const string &dsn) {
 	ODBCConnectionParameters config;
 	unordered_set<string> unused_params;
@@ -341,7 +405,7 @@ string ODBCUtils::BuildConnectionString(const string &dsn) {
 		connection_string += "DATABASE=" + EscapeODBCConnectionValue(config.database) + ";";
 	}
 	if (!config.dbq.empty()) {
-		connection_string += "DBQ=" + EscapeODBCConnectionValue(config.dbq) + ";";
+		connection_string += "DBQ=" + EscapeODBCConnectionValue(NormalizeOracleDBQ(config.dbq)) + ";";
 	}
 	if (config.port != 0) {
 		connection_string += "PORT=" + std::to_string(config.port) + ";";
@@ -410,7 +474,7 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env) {
 	}
 
 	if (!SQL_SUCCEEDED(ret)) {
-		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "");
+		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "oracle");
 		SQLFreeHandle(SQL_HANDLE_DBC, dbc);
 		SQLFreeHandle(SQL_HANDLE_ENV, env);
 		if (!source.message.empty())

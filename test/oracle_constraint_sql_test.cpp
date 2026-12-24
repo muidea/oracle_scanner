@@ -27,6 +27,17 @@ int main() {
 		Require(sql.find("ON rc.owner IS NOT NULL") == string::npos);
 		Require(sql.find("AND c.table_name IN ('ORDERS')") != string::npos);
 	}
+	for (bool virtual_columns : {false, true}) {
+		OracleRelationalCapabilities caps {false, false, false, virtual_columns};
+		auto sql = OracleRelationalMetadataSQL("columnProperties", "TEST_USER", caps, {"ORDERS"});
+		Require(sql.find("AND c.column_id IS NOT NULL") != string::npos);
+		Require(sql.find("AND c.table_name IN ('ORDERS')") != string::npos);
+		if (virtual_columns) {
+			Require(sql.find("FROM all_tab_cols c") != string::npos);
+		} else {
+			Require(sql.find("FROM all_tab_columns c") != string::npos);
+		}
+	}
 	std::cout << "PASS: Oracle constraints SQL avoids ORA-01417 outer-join predicates and preserves index_owner guard\n";
 	return 0;
 }

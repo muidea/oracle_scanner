@@ -16,8 +16,10 @@
 #include "odbc_types.hpp"
 #include "odbc_utils.hpp"
 #include <atomic>
+#include <chrono>
 
 namespace duckdb {
+class ClientContext;
 class ODBCBinaryWriter;
 class ODBCTextWriter;
 struct ODBCBinaryReader;
@@ -33,15 +35,17 @@ struct OwnedODBCConnection {
 	}
 	~OwnedODBCConnection() {
 		if (connection) {
-			// A SQL-text COMMIT/ROLLBACK does not finish the ODBC driver's
-			// manual transaction state. SQLDisconnect can then return 25000,
-			// leaving both the native handle and the Oracle session alive.
-			// End that state through ODBC before disconnecting. Cleanup must
-			// only roll back; it must never commit an uncertain operation.
-			SQLULEN autocommit = SQL_AUTOCOMMIT_OFF;
-			auto mode = SQLGetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT, &autocommit, sizeof(autocommit), nullptr);
-			if (!SQL_SUCCEEDED(mode) || autocommit == SQL_AUTOCOMMIT_OFF) {
-				SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK);
+			if (!broken.load(std::memory_order_acquire)) {
+				// A SQL-text COMMIT/ROLLBACK does not finish the ODBC driver's
+				// manual transaction state. SQLDisconnect can then return 25000,
+				// leaving both the native handle and the Oracle session alive.
+				// End that state through ODBC before disconnecting. Cleanup must
+				// only roll back; it must never commit an uncertain operation.
+				SQLULEN autocommit = SQL_AUTOCOMMIT_OFF;
+				auto mode = SQLGetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT, &autocommit, sizeof(autocommit), nullptr);
+				if (!SQL_SUCCEEDED(mode) || autocommit == SQL_AUTOCOMMIT_OFF) {
+					SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK);
+				}
 			}
 			SQLDisconnect(connection);
 			SQLFreeHandle(SQL_HANDLE_DBC, connection);
@@ -58,6 +62,7 @@ struct OwnedODBCConnection {
 	// Process-local transport identity, not an Oracle SID or credential.
 	uint64_t diagnostic_id;
 	std::atomic<uint64_t> query_sequence {0};
+	std::atomic<bool> broken {false};
 };
 
 // Optional statement-local diagnostics; never a shared cache or connection state.
@@ -108,10 +113,14 @@ public:
 	static shared_ptr<ODBCConnection> Open(ODBCTypeConfig type_config, const string &connection_string);
 	void Execute(const string &query);
 	void Execute(const string &query, vector<Value> params);
-	unique_ptr<ODBCResult> Query(const string &query, ODBCResultStreaming streaming);
-	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming);
+	unique_ptr<ODBCResult> Query(const string &query, ODBCResultStreaming streaming, ClientContext *context = nullptr);
+	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
+	                             ClientContext *context = nullptr);
 	unique_ptr<ODBCResult> QueryWithTimeout(const string &query, ODBCResultStreaming streaming,
-	                                        uint32_t timeout_seconds, ODBCQueryMetrics *metrics = nullptr);
+	                                        uint32_t timeout_seconds, ODBCQueryMetrics *metrics = nullptr,
+	                                        ClientContext *context = nullptr);
+	void DescribeQuery(const string &query, uint32_t timeout_seconds, vector<string> &names,
+	                   vector<LogicalType> &types, ClientContext *context = nullptr);
 
 	bool IsOpen();
 	void Close();
@@ -134,18 +143,29 @@ public:
 	static bool DebugPrintQueries();
 
 	bool CheckConnectionHealth();
+	void MarkBroken() noexcept {
+		broken.store(true, std::memory_order_release);
+		if (connection) {
+			connection->broken.store(true, std::memory_order_release);
+		}
+	}
+	bool IsBroken() const noexcept {
+		return broken.load(std::memory_order_acquire);
+	}
 	void ReleaseConnection();
 	void ResetSessionTemporalSettings();
 
 private:
 	unique_ptr<ODBCResult> QueryInternal(const string &query, vector<Value> params, ODBCResultStreaming streaming,
 	                                     ODBCConnectorInterface con_interface, uint32_t timeout_seconds = 0,
-	                                     ODBCQueryMetrics *metrics = nullptr);
+	                                     ODBCQueryMetrics *metrics = nullptr, ClientContext *context = nullptr);
 	idx_t ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
-	                  uint32_t timeout_seconds = 0, ODBCQueryMetrics *metrics = nullptr);
+	                  bool has_deadline = false, std::chrono::steady_clock::time_point deadline = {},
+	                  ODBCQueryMetrics *metrics = nullptr, ClientContext *context = nullptr);
 
 	std::recursive_mutex query_lock;
 	std::atomic<bool> connection_busy {false};
+	std::atomic<bool> broken {false};
 	shared_ptr<OwnedODBCConnection> connection;
 	string dsn;
 	ODBCTypeConfig type_config;

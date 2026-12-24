@@ -13,6 +13,9 @@ namespace duckdb {
 
 ODBCTransaction::ODBCTransaction(ODBCCatalog &odbc_catalog, TransactionManager &manager, ClientContext &context)
     : Transaction(manager, context), odbc_catalog(odbc_catalog), access_mode(odbc_catalog.access_mode) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 	Value odbc_session_time_zone;
 	if (context.TryGetCurrentSetting(Identifier("oracle_session_time_zone"), odbc_session_time_zone) &&
 	    !odbc_session_time_zone.IsNull()) {
@@ -91,7 +94,9 @@ unique_ptr<ODBCResult> ODBCTransaction::Query(const string &query) {
 		throw InternalException("ODBCTransaction::Query called but pool connection is not valid");
 	}
 
-	return pool_connection.GetConnection()->Query(query, ODBCResultStreaming::FORCE_MATERIALIZATION);
+	auto ctx_ptr = context.lock();
+	return pool_connection.GetConnection()->QueryWithTimeout(query, ODBCResultStreaming::FORCE_MATERIALIZATION, 60,
+	                                                         nullptr, ctx_ptr.get());
 }
 
 ODBCTransaction &ODBCTransaction::Get(ClientContext &context, Catalog &catalog) {

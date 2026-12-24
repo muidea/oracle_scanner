@@ -1,4 +1,5 @@
 #include "storage/odbc_schema_entry.hpp"
+#include "duckdb/common/error_data.hpp"
 
 namespace duckdb {
 
@@ -98,10 +99,26 @@ optional_ptr<CatalogEntry> ODBCSchemaEntry::LookupEntry(CatalogTransaction trans
 	}
 
 	if (lookup_type == CatalogType::TABLE_ENTRY || lookup_type == CatalogType::VIEW_ENTRY) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		try {
 			auto refreshed = tables.RefreshTable(context, entry_name);
 			return refreshed;
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &ex) {
+			if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
+			// If the probe fails (e.g., the table truly does not exist), fall
+			// back to returning nullptr so the binder can report a standard
+			// "table does not exist" error.
+			return nullptr;
 		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			// If the probe fails (e.g., the table truly does not exist), fall
 			// back to returning nullptr so the binder can report a standard
 			// "table does not exist" error.

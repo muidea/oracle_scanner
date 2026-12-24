@@ -3,6 +3,7 @@
 #include "odbc_exact_numeric.hpp"
 
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_storage.hpp"
 #include "oracle_scanner_extension.hpp"
 #include "oracle_temporal_utils.hpp"
@@ -121,6 +122,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ODBCQueryFunction query_function;
 	loader.RegisterFunction(query_function);
+	static auto bind_fn = +[](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+	                          vector<Identifier> &names) -> unique_ptr<FunctionData> {
+		names = {Identifier("rows_fetched"), Identifier("bytes_fetched")};
+		return_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		return make_uniq<FQEFetchMetricsBindData>("fqe_oracle_fetch_metrics");
+	};
+	RegisterFQEFetchMetricsFunction(loader, "oracle_fetch_metrics", bind_fn);
 
 	ODBCMetadataFunction metadata_function;
 	loader.RegisterFunction(metadata_function);
@@ -149,6 +157,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("oracle_experimental_filter_pushdown",
 	                          "Whether or not to use filter pushdown (currently experimental)", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(true));
+	config.AddExtensionOption("oracle_topn_pushdown",
+	                          "Whether to push down ORDER BY ... LIMIT [OFFSET] (TopN) queries to Oracle",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("oracle_debug_show_queries", "DEBUG SETTING: print all queries sent to Oracle to stdout",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), SetODBCDebugQueryPrint);
 	config.AddExtensionOption("oracle_session_time_zone",

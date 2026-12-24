@@ -41,6 +41,7 @@ enum class ODBCConnectorInterface { UNINITIALIZED, BASIC, PREPARED_STATEMENT };
 class ODBCUtils {
 public:
 	static std::tuple<ODBCConnectionParameters, unordered_set<string>> ParseConnectionParameters(const string &dsn);
+	static string NormalizeOracleDBQ(const string &dbq);
 	static string BuildConnectionString(const string &dsn);
 	static SQLHDBC Connect(const string &dsn, SQLHENV &out_env);
 

@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_utils.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -94,58 +95,178 @@ static unique_ptr<FunctionData> ODBCBind(ClientContext &context, TableFunctionBi
 	throw InternalException("ODBCBind");
 }
 
+static string FormatOracleSelectProjection(const OracleSelectColumn &col, const string &table_qualifier) {
+	if (col.is_row_id) {
+		return "NULL";
+	}
+	auto quoted = ODBCUtils::WriteIdentifier(col.remote_name);
+	string qualified = table_qualifier.empty() ? quoted : (table_qualifier + "." + quoted);
+	if (col.is_timestamp_tz) {
+		// Oracle ODBC describes TSTZ/TSLTZ inconsistently and omits offsets/BC sign unless formatted
+		// explicitly at UTC ('+00:00') with SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM.
+		return "TO_CHAR(" + qualified + " AT TIME ZONE '+00:00', 'SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM')";
+	}
+	return qualified;
+}
+
+static string NormalizeOracleSourceTypeName(const string &raw_type) {
+	string normalized = raw_type;
+	auto paren = normalized.find('(');
+	if (paren != string::npos) {
+		normalized.resize(paren);
+	}
+	StringUtil::Trim(normalized);
+	return StringUtil::Upper(normalized);
+}
+
+bool IsOracleOrderByColumnPushable(const LogicalType &duckdb_type, const string &oracle_source_type) {
+	switch (duckdb_type.id()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return true;
+	case LogicalTypeId::VARCHAR: {
+		auto collation = StringType::GetCollation(duckdb_type);
+		if (collation == "oracle_exact_numeric") {
+			return true;
+		}
+		if (!collation.empty()) {
+			return false;
+		}
+		auto source_upper = NormalizeOracleSourceTypeName(oracle_source_type);
+		return source_upper == "VARCHAR2" || source_upper == "NVARCHAR2" || source_upper == "VARCHAR" ||
+		       source_upper == "CHAR" || source_upper == "NCHAR" || source_upper == "ROWID" ||
+		       source_upper == "UROWID";
+	}
+	default:
+		return false;
+	}
+}
+
+string BuildOracleScanSQL(const string &schema_name, const string &table_name,
+                          const vector<OracleSelectColumn> &select_columns, const string &where_clause,
+                          const vector<OracleOrderBySQLItem> &order_by, bool has_limit, idx_t limit_count,
+                          idx_t offset_count, bool allow_limit_pushdown) {
+	auto target = ODBCUtils::WriteIdentifier(schema_name) + "." + ODBCUtils::WriteIdentifier(table_name);
+	if (order_by.empty()) {
+		string select = "SELECT ";
+		for (idx_t c = 0; c < select_columns.size(); c++) {
+			if (c > 0) {
+				select += ", ";
+			}
+			select += FormatOracleSelectProjection(select_columns[c], "");
+		}
+		select += " FROM " + target;
+		if (!where_clause.empty()) {
+			select += " WHERE (" + where_clause + ")";
+		}
+		if (allow_limit_pushdown && has_limit && offset_count == 0) {
+			select += where_clause.empty() ? " WHERE " : " AND ";
+			select += "ROWNUM <= " + to_string(limit_count);
+		}
+		return select;
+	}
+
+	const string table_alias = "\"__t\"";
+	vector<string> outer_aliases;
+	outer_aliases.reserve(select_columns.size());
+	string inner = "SELECT ";
+	if (select_columns.empty()) {
+		inner += "NULL AS \"__c0\"";
+	} else {
+		for (idx_t c = 0; c < select_columns.size(); c++) {
+			if (c > 0) {
+				inner += ", ";
+			}
+			auto alias = "\"__c" + to_string(c) + "\"";
+			outer_aliases.push_back(alias);
+			inner += FormatOracleSelectProjection(select_columns[c], table_alias) + " AS " + alias;
+		}
+	}
+	inner += " FROM " + target + " " + table_alias;
+	if (!where_clause.empty()) {
+		inner += " WHERE (" + where_clause + ")";
+	}
+	inner += " ORDER BY ";
+	for (idx_t i = 0; i < order_by.size(); i++) {
+		if (i > 0) {
+			inner += ", ";
+		}
+		inner += table_alias + "." + ODBCUtils::WriteIdentifier(order_by[i].remote_name);
+		inner += (order_by[i].direction == OrderType::DESCENDING) ? " DESC" : " ASC";
+		inner += (order_by[i].null_order == OrderByNullType::NULLS_FIRST) ? " NULLS FIRST" : " NULLS LAST";
+	}
+
+	string projected = outer_aliases.empty() ? "\"__c0\"" : StringUtil::Join(outer_aliases, ", ");
+	if (!allow_limit_pushdown || !has_limit || offset_count > NumericLimits<idx_t>::Maximum() - limit_count) {
+		return inner;
+	}
+	if (offset_count == 0) {
+		return "SELECT " + projected + " FROM (" + inner + ") WHERE ROWNUM <= " + to_string(limit_count);
+	}
+	auto upper_bound = offset_count + limit_count;
+	return "SELECT " + projected + " FROM (SELECT " + projected + ", ROWNUM AS \"__rn\" FROM (" + inner +
+	       ") WHERE ROWNUM <= " + to_string(upper_bound) + ") WHERE \"__rn\" > " + to_string(offset_count);
+}
+
 static unique_ptr<GlobalTableFunctionState> ODBCInitGlobalState(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<ODBCBindData>();
 	auto &filter_names = bind_data.remote_names.empty() ? bind_data.names : bind_data.remote_names;
 	auto pushdown = ODBCFilterPushdown::TransformFiltersWithFallback(input.column_ids, input.filters, filter_names);
 
-	// generate the SELECT statement
-	string select;
-	select += "SELECT ";
-
+	vector<OracleSelectColumn> select_columns;
+	select_columns.reserve(input.column_ids.size());
 	for (idx_t c = 0; c < input.column_ids.size(); c++) {
-		if (c > 0) {
-			select += ", ";
-		}
+		OracleSelectColumn sel;
 		if (input.column_ids[c] == COLUMN_IDENTIFIER_ROW_ID) {
-			select += "NULL";
+			sel.is_row_id = true;
 		} else {
 			auto column_id = input.column_ids[c];
 			auto &col = bind_data.table.GetColumn(LogicalIndex(column_id));
-			string col_name;
 			if (column_id < bind_data.remote_names.size()) {
-				col_name = bind_data.remote_names[column_id];
+				sel.remote_name = bind_data.remote_names[column_id];
 			} else {
-				col_name = col.GetName().GetIdentifierName();
+				sel.remote_name = col.GetName().GetIdentifierName();
 			}
-			auto quoted = ODBCUtils::WriteIdentifier(col_name);
-			if (col.Type().id() == LogicalTypeId::TIMESTAMP_TZ) {
-				// Oracle ODBC describes TSTZ/TSLTZ inconsistently and omits offsets/BC sign unless formatted
-				// explicitly at UTC ('+00:00') with SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM.
-				select += "TO_CHAR(" + quoted + " AT TIME ZONE '+00:00', 'SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM')";
-			} else {
-				select += quoted;
-			}
+			sel.is_timestamp_tz = (col.Type().id() == LogicalTypeId::TIMESTAMP_TZ);
 		}
+		select_columns.push_back(std::move(sel));
 	}
-	select += " FROM ";
-	select += ODBCUtils::WriteIdentifier(bind_data.table.schema.name.GetIdentifierName());
-	select += ".";
-	select += ODBCUtils::WriteIdentifier(bind_data.table.name.GetIdentifierName());
-	if (!pushdown.where_clause.empty()) {
-		select += " WHERE (" + pushdown.where_clause + ")";
+
+	vector<OracleOrderBySQLItem> order_by_sql;
+	order_by_sql.reserve(bind_data.order_by.size());
+	for (const auto &item : bind_data.order_by) {
+		OracleOrderBySQLItem sql_item;
+		if (item.column_index < bind_data.remote_names.size()) {
+			sql_item.remote_name = bind_data.remote_names[item.column_index];
+		} else if (item.column_index < bind_data.names.size()) {
+			sql_item.remote_name = bind_data.names[item.column_index];
+		} else {
+			sql_item.remote_name = bind_data.table.GetColumn(LogicalIndex(item.column_index)).GetName().GetIdentifierName();
+		}
+		sql_item.direction = item.direction;
+		sql_item.null_order = item.null_order;
+		order_by_sql.push_back(std::move(sql_item));
 	}
-	if (!bind_data.limit.empty() && pushdown.unpushed_filter_columns.empty() &&
-	    (!input.filters || !input.filters->HasMultiColumnFilters())) {
-		select += pushdown.where_clause.empty() ? " WHERE " : " AND ";
-		select += "ROWNUM <= " + bind_data.limit;
-	}
+
+	bool allow_limit_pushdown =
+	    pushdown.unpushed_filter_columns.empty() && (!input.filters || !input.filters->HasMultiColumnFilters());
+	auto select =
+	    BuildOracleScanSQL(bind_data.table.schema.name.GetIdentifierName(), bind_data.table.name.GetIdentifierName(),
+	                       select_columns, pushdown.where_clause, order_by_sql, bind_data.has_limit,
+	                       bind_data.limit_count, bind_data.offset_count, allow_limit_pushdown);
 
 	// run the query
 	auto &transaction = ODBCTransaction::Get(context, bind_data.table.catalog);
 	auto &con = transaction.GetConnection();
 
-	auto query_result = con.Query(select, bind_data.streaming);
+	auto query_result = con.Query(select, bind_data.streaming, &context);
 
 	// 检查查询结果是否为空
 	if (!query_result) {
@@ -201,13 +322,14 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	}
 
 	while (true) {
-		DataChunk &res_chunk = gstate.result->NextChunk();
+		DataChunk &res_chunk = gstate.result->NextChunk(&context);
 
 		// 空结果集，设置输出为空
 		if (res_chunk.size() == 0) {
 			output.SetChildCardinality(0);
 			return;
 		}
+		FQERecordFetchMetrics(context, "fqe_oracle_fetch_metrics", res_chunk);
 
 		// 没有列的结果集，设置输出为空
 		if (res_chunk.ColumnCount() == 0) {
@@ -282,6 +404,24 @@ static InsertionOrderPreservingMap<string> ODBCScanToString(TableFunctionToStrin
 	InsertionOrderPreservingMap<string> result;
 	auto &bind_data = input.bind_data->Cast<ODBCBindData>();
 	result["Table"] = bind_data.table.name.GetIdentifierName();
+	if (!bind_data.order_by.empty()) {
+		vector<string> order_parts;
+		order_parts.reserve(bind_data.order_by.size());
+		for (const auto &item : bind_data.order_by) {
+			string col = item.column_index < bind_data.names.size() ? bind_data.names[item.column_index]
+			                                                        : to_string(item.column_index);
+			string dir = (item.direction == OrderType::DESCENDING) ? "DESC" : "ASC";
+			string nulls = (item.null_order == OrderByNullType::NULLS_FIRST) ? "NULLS FIRST" : "NULLS LAST";
+			order_parts.push_back(col + " " + dir + " " + nulls);
+		}
+		result["OrderBy"] = StringUtil::Join(order_parts, ", ");
+	}
+	if (bind_data.has_limit) {
+		result["Limit"] = to_string(bind_data.limit_count);
+		if (bind_data.offset_count > 0) {
+			result["Offset"] = to_string(bind_data.offset_count);
+		}
+	}
 	return result;
 }
 
@@ -373,16 +513,23 @@ static unique_ptr<FunctionData> ODBCQueryBind(ClientContext &context, TableFunct
 		params = StructValue::GetChildren(struct_val);
 	}
 
-	unique_ptr<ODBCResult> result;
 	if (params.empty()) {
-		result = transaction.GetConnection().QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
-		                                                      ORACLE_QUERY_TIMEOUT_SECONDS);
-	} else {
-		// Keep parameterized oracle_query calls on the existing prepared-statement
-		// path. Metadata queries are literal-only, while callers using params must
-		// retain the ABI's parameter binding semantics.
-		result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION);
+		vector<string> raw_names;
+		transaction.GetConnection().DescribeQuery(sql, ORACLE_QUERY_TIMEOUT_SECONDS, raw_names, return_types, &context);
+		for (auto &raw_name : raw_names) {
+			names.emplace_back(raw_name);
+		}
+		if (return_types.empty()) {
+			throw InvalidInputException("Failed to fetch return types for query '%s'", sql);
+		}
+		return make_uniq<ODBCQueryBindData>(catalog, nullptr, std::move(sql));
 	}
+
+	// Keep parameterized oracle_query calls on the existing prepared-statement
+	// path. Metadata queries are literal-only, while callers using params must
+	// retain the ABI's parameter binding semantics.
+	auto result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION,
+	                                                &context);
 	for (auto &field : result->Fields()) {
 		names.emplace_back(field.name);
 		return_types.push_back(field.duckdb_type);
@@ -401,7 +548,11 @@ static unique_ptr<GlobalTableFunctionState> ODBCQueryInitGlobalState(ClientConte
 		odbc_result = std::move(bind_data.result);
 	} else {
 		auto &transaction = ODBCTransaction::Get(context, bind_data.catalog);
-		odbc_result = transaction.GetConnection().Query(bind_data.query, ODBCResultStreaming::FORCE_MATERIALIZATION);
+		auto streaming = bind_data.streaming == ODBCResultStreaming::ALLOW_STREAMING
+		                     ? ODBCResultStreaming::ALLOW_STREAMING
+		                     : ODBCResultStreaming::FORCE_MATERIALIZATION;
+		odbc_result = transaction.GetConnection().QueryWithTimeout(bind_data.query, streaming,
+		                                                           ORACLE_QUERY_TIMEOUT_SECONDS, nullptr, &context);
 	}
 
 	return make_uniq<ODBCGlobalState>(std::move(odbc_result));
@@ -444,9 +595,10 @@ static idx_t OracleCapabilityCount(string value, const string &name) {
 }
 
 static OracleRelationalCapabilities ProbeOracleRelationalCapabilities(ODBCConnection &connection,
-                                                                      ODBCQueryMetrics *metrics = nullptr) {
+                                                                      ODBCQueryMetrics *metrics = nullptr,
+                                                                      ClientContext *context = nullptr) {
 	auto result = connection.QueryWithTimeout(OracleCapabilitySQL(), ODBCResultStreaming::FORCE_MATERIALIZATION,
-	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, metrics);
+	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, metrics, context);
 	if (result->Fields().size() != 4 || !result->Next()) {
 		throw InvalidInputException("Unexpected Oracle relational metadata capability result");
 	}
@@ -508,8 +660,8 @@ string OracleRelationalMetadataSQL(const string &category, const string &owner,
 		       "AS default_definition," +
 		       identity_generation + " AS identity_generation," + virtual_column +
 		       " AS virtual_column,c.data_type AS data_type FROM " + column_catalog + " c" + identity_join +
-		       " WHERE c.owner=" + OracleMetadataLiteral(owner) + table_scope + visible_condition +
-		       " ORDER BY c.table_name,c.column_id";
+		       " WHERE c.owner=" + OracleMetadataLiteral(owner) + " AND c.column_id IS NOT NULL" + table_scope +
+		       visible_condition + " ORDER BY c.table_name,c.column_id";
 	}
 	if (category == "constraints") {
 		// SEARCH_CONDITION is LONG on Oracle 11g. ODBC drivers cannot bind it
@@ -686,7 +838,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 		OracleRelationalCapabilities capabilities;
 		if (!odbc_catalog.TryGetCachedRelationalCapabilities(capabilities)) {
 			phases.probe_calls++;
-			capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe);
+			capabilities = ProbeOracleRelationalCapabilities(connection, &phases.probe, &context);
 			odbc_catalog.CacheRelationalCapabilities(capabilities);
 		}
 		virtual_columns = capabilities.virtual_columns;
@@ -697,7 +849,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 	phases.SetSQL(sql);
 	auto result = connection.QueryWithTimeout(sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
 	                                          ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS,
-	                                          category == "capabilities" ? &phases.probe : &phases.query);
+	                                          category == "capabilities" ? &phases.probe : &phases.query, &context);
 	if (category == "columnProperties" || category == "indexes") {
 		const idx_t column = category == "columnProperties" ? 5 : 15;
 		const vector<idx_t> keys =
@@ -709,7 +861,7 @@ static unique_ptr<FunctionData> ODBCRelationalMetadataBind(ClientContext &contex
 			const auto before_fetch = phases.query.fetch_us;
 			phases.category_calls++;
 			sparse = connection.QueryWithTimeout(sparse_sql, ODBCResultStreaming::FORCE_MATERIALIZATION,
-			                                     ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, &phases.query);
+			                                     ORACLE_RELATIONAL_QUERY_TIMEOUT_SECONDS, &phases.query, &context);
 			phases.sparse_rows = phases.query.rows - before_rows;
 			phases.sparse_fetch_us = phases.query.fetch_us - before_fetch;
 		}

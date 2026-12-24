@@ -27,8 +27,6 @@ public:
 	                                                             optional_ptr<TableFilterSet> filters,
 	                                                             const vector<string> &names);
 	static bool TryTransformComparison(ExpressionType type, string &out);
-
-private:
 	static bool TryTransformFilter(const string &column_name, const TableFilter &filter, string &out);
 };
 

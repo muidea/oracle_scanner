@@ -40,6 +40,7 @@ private:
 class ODBCConnectionPool {
 public:
 	static constexpr const idx_t DEFAULT_MAX_CONNECTIONS = 64;
+	static constexpr const idx_t DEFAULT_IDLE_TIMEOUT_SECONDS = 180;
 
 	ODBCConnectionPool(ODBCCatalog &odbc_catalog, idx_t maximum_connections = DEFAULT_MAX_CONNECTIONS);
 
@@ -55,14 +56,19 @@ public:
 	static void ODBCSetConnectionCache(ClientContext &context, SetScope scope, Value &parameter);
 
 private:
+	struct CachedODBCConnection {
+		shared_ptr<ODBCConnection> connection;
+		std::chrono::steady_clock::time_point last_used;
+	};
+
 	ODBCCatalog &odbc_catalog;
 	mutex connection_lock;
 	idx_t active_connections;
 	idx_t maximum_connections;
-	vector<shared_ptr<ODBCConnection>> connection_cache;
+	vector<CachedODBCConnection> connection_cache;
 
 private:
-	ODBCPoolConnection GetConnectionInternal();
+	ODBCPoolConnection GetConnectionInternal(vector<shared_ptr<ODBCConnection>> &expired);
 };
 
 } // namespace duckdb

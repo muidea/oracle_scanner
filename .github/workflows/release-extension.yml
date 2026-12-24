@@ -1,5 +1,5 @@
 # Template GitHub Actions workflow for each custom DuckDB v2.0.0 extension repository
-# (duckdb-postgres, duckdb-mysql, oracle_scanner, sqlserver_scanner, odbc_catalog_scanner)
+# (duckdb-postgres, duckdb-mysql, oracle_scanner, sqlserver_scanner, odbc_catalog_scanner, pg_adapter)
 # on branch `2.0.0`.
 #
 # Copy into `<extension-repo>/.github/workflows/release-extension.yml`, commit to `2.0.0`,
@@ -93,6 +93,14 @@ jobs:
                   'required_symbol': 'RegisterDb2GuardedCRUD',
                   'require_libodbc': 'true',
               },
+              'pg_adapter': {
+                  'use_vcpkg': 'false',
+                  'vcpkg_commit': '',
+                  'vcpkg_triplet': '',
+                  'extra_cmake_flags': '-DBUILD_SHELL=0 -DBUILD_UNITTESTS=0 -DPG_ADAPTER_BUILD_RESOURCE_TESTS=ON',
+                  'required_symbol': 'pg_adapter_duckdb_cpp_init',
+                  'require_libodbc': 'false',
+              },
           }
 
           makefile = pathlib.Path('Makefile').read_text(encoding='utf-8')
@@ -169,13 +177,79 @@ jobs:
           import json
           import os
           import pathlib
+          import re
           import shutil
+          import struct
           import subprocess
+          import tarfile
+          import tempfile
 
           ext_name = os.environ['EXT_NAME']
           rel_tag = os.environ['REL_TAG']
           required_symbol = os.environ['REQUIRED_SYMBOL']
           require_libodbc = os.environ['REQUIRE_LIBODBC'] == 'true'
+
+          def parse_elf64_end(data: bytes) -> int:
+              assert len(data) >= 64 and data[:4] == b'\x7fELF', 'not an ELF file'
+              assert data[4] == 2, f'unsupported ELF class: {data[4]}'
+              endian = '<' if data[5] == 1 else '>'
+              e_phoff, e_shoff = struct.unpack_from(endian + 'QQ', data, 32)
+              e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(endian + 'HHHH', data, 54)
+              elf_end = 64
+              if e_phoff and e_phnum:
+                  elf_end = max(elf_end, e_phoff + e_phentsize * e_phnum)
+                  for i in range(e_phnum):
+                      off = e_phoff + i * e_phentsize
+                      p_offset, _, _, p_filesz = struct.unpack_from(endian + 'QQQQ', data, off + 8)
+                      elf_end = max(elf_end, p_offset + p_filesz)
+              if e_shoff and e_shnum:
+                  elf_end = max(elf_end, e_shoff + e_shentsize * e_shnum)
+                  for i in range(e_shnum):
+                      off = e_shoff + i * e_shentsize
+                      sh_type = struct.unpack_from(endian + 'I', data, off + 4)[0]
+                      sh_offset, sh_size = struct.unpack_from(endian + 'QQ', data, off + 24)
+                      if sh_type != 8:  # SHT_NOBITS
+                          elf_end = max(elf_end, sh_offset + sh_size)
+              assert elf_end <= len(data), f'computed ELF end {elf_end} exceeds file length {len(data)}'
+              return elf_end
+
+          def read_build_id(path: pathlib.Path) -> str | None:
+              out = subprocess.check_output(['readelf', '-n', str(path)], text=True)
+              m = re.search(r'Build ID:\s*([0-9a-fA-F]+)', out)
+              return m.group(1).lower() if m else None
+
+          def verify_footer_and_deps(bin_path: pathlib.Path, check_required: bool) -> bytes:
+              ldd_out = subprocess.check_output(['ldd', str(bin_path)], text=True)
+              print(ldd_out)
+              assert 'not found' not in ldd_out, f'Missing shared libraries in {bin_path}'
+              if require_libodbc:
+                  assert 'libodbc.so.2' in ldd_out, f'Expected libodbc.so.2 linkage in {bin_path}'
+
+              data = bin_path.read_bytes()
+              nm_dyn = subprocess.run(['nm', '-D', '--defined-only', str(bin_path)], capture_output=True, text=True, check=False).stdout
+              if check_required:
+                  nm_all = subprocess.run(['nm', '--defined-only', str(bin_path)], capture_output=True, text=True, check=False).stdout
+                  symbols_text = nm_dyn + '\n' + nm_all
+                  assert required_symbol in symbols_text or required_symbol.encode('utf-8') in data, (
+                      f'Missing guarded CRUD symbol {required_symbol!r} in {bin_path}'
+                  )
+              init_matches = [line.strip() for line in nm_dyn.splitlines() if 'duckdb_cpp_init' in line]
+              print('Dynamic entry symbols:', init_matches[:10])
+              assert init_matches, f'Missing dynamic duckdb_cpp_init export in {bin_path}'
+
+              assert len(data) >= 512, f'Extension binary shorter than 512 bytes: {len(data)}'
+              slots = [data[-512:][i * 32:(i + 1) * 32].rstrip(b'\x00').decode('utf-8', errors='strict') for i in range(8)]
+              print('Footer slots:', slots)
+              assert slots[4] == rel_tag, f'Footer extension_version {slots[4]!r} != release_tag {rel_tag!r}'
+              assert slots[5] == 'v2.0.0', f'Footer duckdb_version {slots[5]!r} != v2.0.0'
+              assert slots[6] == 'linux_amd64', f'Footer platform {slots[6]!r} != linux_amd64'
+              assert slots[7] == '4', f'Footer format_version {slots[7]!r} != 4'
+              return data
+
+          dist_dir = pathlib.Path('dist')
+          dist_dir.mkdir(parents=True, exist_ok=True)
+          dbg_dir = dist_dir / 'debug-symbols'
+          dbg_dir.mkdir(parents=True, exist_ok=True)
 
           try:
               ext_bin = pathlib.Path(f'build/release/extension/{ext_name}/{ext_name}.duckdb_extension')
@@ -184,37 +258,59 @@ jobs:
               assert ext_bin is not None and ext_bin.is_file() and ext_bin.stat().st_size > 0, (
                   f'Missing extension binary for {ext_name} under build/release'
               )
-              print(f'Extension binary: {ext_bin} ({ext_bin.stat().st_size} bytes)')
+              print(f'Extension binary (unstripped): {ext_bin} ({ext_bin.stat().st_size} bytes)')
+              raw_unstripped = verify_footer_and_deps(ext_bin, check_required=True)
 
-              ldd_out = subprocess.check_output(['ldd', str(ext_bin)], text=True)
-              print(ldd_out)
-              assert 'not found' not in ldd_out, f'Missing shared libraries in {ext_bin}'
-              if require_libodbc:
-                  assert 'libodbc.so.2' in ldd_out, f'Expected libodbc.so.2 linkage in {ext_bin}'
+              if ext_name == 'pg_adapter':
+                  resource_test = pathlib.Path('build/release/extension/pg_adapter/pg_adapter_resource_test')
+                  if not resource_test.is_file():
+                      resource_test = next(pathlib.Path('build/release').rglob('pg_adapter_resource_test'), None)
+                  assert resource_test is not None and resource_test.is_file(), 'Missing pg_adapter_resource_test binary'
+                  subprocess.run([str(resource_test)], check=True)
 
-              raw = ext_bin.read_bytes()
-              nm_dyn = subprocess.run(['nm', '-D', '--defined-only', str(ext_bin)], capture_output=True, text=True, check=False).stdout
-              nm_all = subprocess.run(['nm', '--defined-only', str(ext_bin)], capture_output=True, text=True, check=False).stdout
-              symbols_text = nm_dyn + '\n' + nm_all
-              guarded_lines = [line.strip() for line in nm_dyn.splitlines() if 'Guarded' in line or 'duckdb_cpp_init' in line]
-              print('Guarded/entry symbols:', guarded_lines[:20])
-              assert required_symbol in symbols_text or required_symbol.encode('utf-8') in raw, (
-                  f'Missing guarded CRUD symbol {required_symbol!r} in {ext_bin}'
+              elf_end = parse_elf64_end(raw_unstripped)
+              trailing = raw_unstripped[elf_end:]
+              assert trailing and b'duckdb_signature' in trailing, (
+                  f'Expected DuckDB extension footer with duckdb_signature (elf_end={elf_end}, total={len(raw_unstripped)})'
               )
 
-              assert len(raw) >= 512, f'Extension binary shorter than 512 bytes: {len(raw)}'
-              slots = [raw[-512:][i * 32:(i + 1) * 32].rstrip(b'\x00').decode('utf-8', errors='strict') for i in range(8)]
-              print('Footer slots:', slots)
-              assert slots[4] == rel_tag, f'Footer extension_version {slots[4]!r} != release_tag {rel_tag!r}'
-              assert slots[5] == 'v2.0.0', f'Footer duckdb_version {slots[5]!r} != v2.0.0'
-              assert slots[6] == 'linux_amd64', f'Footer platform {slots[6]!r} != linux_amd64'
-              assert slots[7] == '4', f'Footer format_version {slots[7]!r} != 4'
+              with tempfile.TemporaryDirectory(prefix='strip_ext_') as tmp:
+                  tmp_elf = pathlib.Path(tmp) / ext_bin.name
+                  tmp_elf.write_bytes(raw_unstripped[:elf_end])
+                  build_id_before = read_build_id(tmp_elf)
+                  if build_id_before and len(build_id_before) >= 4:
+                      rel_dbg = pathlib.Path('.build-id') / build_id_before[:2] / f'{build_id_before[2:]}.debug'
+                      dbg_out = dbg_dir / rel_dbg
+                      dbg_out.parent.mkdir(parents=True, exist_ok=True)
+                      subprocess.run(['objcopy', '--only-keep-debug', str(tmp_elf), str(dbg_out)], check=True)
+                      (dbg_dir / 'symbols.manifest').write_text(
+                          f'{ext_bin.name} {build_id_before} {rel_dbg.as_posix()}\n',
+                          encoding='utf-8',
+                      )
+                  subprocess.run(['strip', '--strip-unneeded', str(tmp_elf)], check=True)
+                  build_id_after = read_build_id(tmp_elf)
+                  if build_id_before:
+                      assert build_id_after == build_id_before, (
+                          f'Build-ID changed during strip: {build_id_before} -> {build_id_after}'
+                      )
+                  stripped_bytes = tmp_elf.read_bytes() + trailing
+                  assert stripped_bytes.endswith(trailing), 'DuckDB footer verification failed after strip'
+                  ext_bin.write_bytes(stripped_bytes)
+
+              print(
+                  f'Extension binary (stripped): {ext_bin} '
+                  f'({len(raw_unstripped)} -> {ext_bin.stat().st_size} bytes, footer={len(trailing)}B)'
+              )
+              raw = verify_footer_and_deps(ext_bin, check_required=False)
           except AssertionError as exc:
               print(f'::error::{exc}')
               raise
 
-          dist_dir = pathlib.Path('dist')
-          dist_dir.mkdir(parents=True, exist_ok=True)
+          dbg_asset = dist_dir / f'{ext_name}-v2.0.0-linux_amd64-debug-symbols.tar.gz'
+          with tarfile.open(dbg_asset, 'w:gz') as tf:
+              for p in sorted(dbg_dir.rglob('*')):
+                  tf.add(p, arcname=p.relative_to(dbg_dir).as_posix())
+
           raw_asset = dist_dir / f'{ext_name}-v2.0.0-linux_amd64.duckdb_extension'
           gz_asset = dist_dir / f'{ext_name}-v2.0.0-linux_amd64.duckdb_extension.gz'
           shutil.copy2(ext_bin, raw_asset)
@@ -224,8 +320,9 @@ jobs:
 
           raw_sha = hashlib.sha256(raw).hexdigest()
           gz_sha = hashlib.sha256(gz_asset.read_bytes()).hexdigest()
+          dbg_sha = hashlib.sha256(dbg_asset.read_bytes()).hexdigest()
           (dist_dir / 'SHA256SUMS.txt').write_text(
-              f'{raw_sha}  {raw_asset.name}\n{gz_sha}  {gz_asset.name}\n',
+              f'{raw_sha}  {raw_asset.name}\n{gz_sha}  {gz_asset.name}\n{dbg_sha}  {dbg_asset.name}\n',
               encoding='utf-8',
           )
           meta = {
@@ -236,13 +333,16 @@ jobs:
               'duckdb_version': 'v2.0.0',
               'platform': 'linux_amd64',
               'asset': gz_asset.name,
+              'debug_symbols_asset': dbg_asset.name,
               'uncompressed_sha256': raw_sha,
               'compressed_sha256': gz_sha,
+              'debug_symbols_sha256': dbg_sha,
           }
           (dist_dir / 'release-metadata.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fh:
               fh.write(f'raw_sha={raw_sha}\n')
               fh.write(f'gz_asset={gz_asset.as_posix()}\n')
+              fh.write(f'dbg_asset={dbg_asset.as_posix()}\n')
           PY
 
       - name: Publish immutable GitHub Release asset
@@ -253,14 +353,19 @@ jobs:
           REL_TAG: ${{ steps.meta.outputs.release_tag }}
           EXT_NAME: ${{ steps.meta.outputs.ext_name }}
           GZ_ASSET: ${{ steps.pkg.outputs.gz_asset }}
+          DBG_ASSET: ${{ steps.pkg.outputs.dbg_asset }}
         run: |
           extra=()
           if [ "$REF_TYPE" != "tag" ]; then
             extra+=(--target "$COMMIT_SHA")
           fi
-          gh release delete "$REL_TAG" --yes >/dev/null 2>&1 || true
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "::error::Immutable release tag ${REL_TAG} already exists"
+            exit 1
+          fi
           gh release create "$REL_TAG" \
             "$GZ_ASSET" \
+            "$DBG_ASSET" \
             dist/SHA256SUMS.txt \
             dist/release-metadata.json \
             "${extra[@]}" \

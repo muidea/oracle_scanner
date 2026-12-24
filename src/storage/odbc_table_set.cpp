@@ -1,5 +1,6 @@
 #include "storage/odbc_table_set.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include <algorithm>
 
@@ -7,6 +8,7 @@
 #include "storage/odbc_schema_entry.hpp"
 #include "storage/odbc_catalog.hpp"
 
+#include "odbc_cancel_guard.hpp"
 #include "odbc_types.hpp"
 
 namespace duckdb {
@@ -37,6 +39,9 @@ static bool ODBCSchemaIsInternal(const string &name, bool was_quoted) {
 }
 
 void ODBCTableSet::LoadEntries(ClientContext &context) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 	auto &odbc_catalog = schema.ParentCatalog().Cast<ODBCCatalog>();
 	const auto &schema_name = schema.name.GetIdentifierName();
 	if (ODBCSchemaIsInternal(schema_name, odbc_catalog.DefaultSchemaWasQuoted())) {
@@ -66,6 +71,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 	    TO_CHAR(DATA_SCALE)
 	FROM ALL_TAB_COLUMNS
 	WHERE OWNER = ${SCHEMA_NAME}
+	  AND COLUMN_ID IS NOT NULL
 	  AND TABLE_NAME NOT LIKE 'BIN$%'
 	ORDER BY TABLE_NAME, COLUMN_ID
 	)",
@@ -76,7 +82,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 		try {
 			unordered_map<string, string> object_types;
 			auto objects = transaction.Query(objects_query);
-			while (objects->Next()) {
+			while (objects->Next(&context)) {
 				auto object_name = NormalizeObjectName(objects->GetString(0));
 				auto object_type = StringUtil::Upper(objects->GetString(1));
 				if (object_name.empty() || object_name.find('?') != string::npos) {
@@ -93,8 +99,9 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 
 			unordered_map<string, unique_ptr<ODBCTableInfo>> table_infos;
 			ODBCTypeConfig type_config(context);
-			auto columns = transaction.GetConnection().Query(columns_query, ODBCResultStreaming::ALLOW_STREAMING);
-			while (columns->Next()) {
+			auto columns = transaction.GetConnection().QueryWithTimeout(
+			    columns_query, ODBCResultStreaming::ALLOW_STREAMING, 60, nullptr, &context);
+			while (columns->Next(&context)) {
 				auto table_name = NormalizeObjectName(columns->GetString(0));
 				auto object = object_types.find(table_name);
 				if (object == object_types.end()) {
@@ -121,6 +128,7 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 				ColumnDefinition column(Identifier(std::move(column_name)), std::move(column_type));
 				table_info->create_info->columns.AddColumn(std::move(column));
 				table_info->remote_column_names.push_back(std::move(remote_column_name));
+				table_info->source_column_types.push_back(std::move(type_info.type_name));
 			}
 
 			idx_t loaded_count = 0;
@@ -133,7 +141,17 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 				loaded_count++;
 			}
 			return loaded_count;
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &ex) {
+			if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
+			return 0;
 		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			return 0;
 		}
 	};
@@ -160,7 +178,19 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 			auto table_entry = make_uniq<ODBCTableEntry>(catalog, schema, *table_info);
 			CreateEntry(std::move(table_entry));
 			return true;
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &ex) {
+			if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
+			// Ignore per-table probe errors (e.g., 42S02 for corrupted names)
+			// and continue loading remaining tables.
+			return false;
 		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			// Ignore per-table probe errors (e.g., 42S02 for corrupted names)
 			// and continue loading remaining tables.
 			return false;
@@ -172,19 +202,32 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 		idx_t loaded_count = 0;
 		try {
 			auto result = transaction.Query(query);
-			while (result->Next()) {
+			while (result->Next(&context)) {
 				auto object_type = StringUtil::Upper(result->GetString(1));
 				if (load_table_entry(result->GetString(0), object_type != "TABLE")) {
 					loaded_count++;
 				}
 			}
+		} catch (const InterruptException &) {
+			throw;
+		} catch (const Exception &ex) {
+			if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw;
+			}
+			return 0;
 		} catch (...) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			return 0;
 		}
 		return loaded_count;
 	};
 
 	auto load_table_entries_from_odbc_catalog = [&]() -> idx_t {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		auto &transaction = ODBCTransaction::Get(context, catalog);
 		SQLHSTMT stmt = SQL_NULL_HSTMT;
 		auto retcode = SQLAllocHandle(SQL_HANDLE_STMT, transaction.GetConnection().GetConn(), &stmt);
@@ -192,45 +235,68 @@ void ODBCTableSet::LoadEntries(ClientContext &context) {
 			return 0;
 		}
 
-		idx_t loaded_count = 0;
-		auto cleanup = [&]() {
-			if (stmt != SQL_NULL_HSTMT) {
-				SQLFreeStmt(stmt, SQL_CLOSE);
-				SQLFreeHandle(SQL_HANDLE_STMT, stmt);
-				stmt = SQL_NULL_HSTMT;
+		struct StmtGuard {
+			SQLHSTMT h;
+			~StmtGuard() {
+				if (h != SQL_NULL_HSTMT) {
+					SQLFreeStmt(h, SQL_CLOSE);
+					SQLFreeHandle(SQL_HANDLE_STMT, h);
+				}
 			}
-		};
+		} stmt_guard {stmt};
 
-		retcode = SQLTables(stmt, nullptr, 0, (SQLCHAR *)schema_name.c_str(), SQL_NTS, nullptr, 0,
-		                    (SQLCHAR *)"TABLE,VIEW", SQL_NTS);
-		if (!SQL_SUCCEEDED(retcode)) {
-			cleanup();
-			return 0;
+		vector<pair<string, bool>> discovered;
+		{
+			// Ensure cancel_guard drains any in-flight SQLCancelHandle before
+			// stmt_guard frees the statement handle.
+			ODBCStatementCancelGuard cancel_guard(&context, stmt, 60);
+			auto check_cancel = [&]() {
+				if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+					transaction.GetConnection().MarkBroken();
+				}
+				cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
+			};
+			check_cancel();
+			retcode = SQLTables(stmt, nullptr, 0, (SQLCHAR *)schema_name.c_str(), SQL_NTS, nullptr, 0,
+			                    (SQLCHAR *)"TABLE,VIEW", SQL_NTS);
+			check_cancel();
+			if (!SQL_SUCCEEDED(retcode)) {
+				return 0;
+			}
+
+			SQLCHAR table_name_buffer[1024] = {};
+			SQLCHAR table_type_buffer[128] = {};
+			SQLLEN table_name_indicator = 0;
+			SQLLEN table_type_indicator = 0;
+			SQLBindCol(stmt, 3, SQL_C_CHAR, table_name_buffer, sizeof(table_name_buffer), &table_name_indicator);
+			SQLBindCol(stmt, 4, SQL_C_CHAR, table_type_buffer, sizeof(table_type_buffer), &table_type_indicator);
+
+			while (SQL_SUCCEEDED(retcode = SQLFetch(stmt))) {
+				check_cancel();
+				if (table_name_indicator == SQL_NULL_DATA) {
+					continue;
+				}
+				string table_type;
+				if (table_type_indicator != SQL_NULL_DATA) {
+					table_type = StringUtil::Upper(string((char *)table_type_buffer));
+				}
+				if (!table_type.empty() && table_type != "TABLE" && table_type != "BASE TABLE" &&
+				    table_type != "VIEW") {
+					continue;
+				}
+				discovered.emplace_back(string((char *)table_name_buffer), table_type == "VIEW");
+			}
+			check_cancel();
 		}
-
-		SQLCHAR table_name_buffer[1024] = {};
-		SQLCHAR table_type_buffer[128] = {};
-		SQLLEN table_name_indicator = 0;
-		SQLLEN table_type_indicator = 0;
-		SQLBindCol(stmt, 3, SQL_C_CHAR, table_name_buffer, sizeof(table_name_buffer), &table_name_indicator);
-		SQLBindCol(stmt, 4, SQL_C_CHAR, table_type_buffer, sizeof(table_type_buffer), &table_type_indicator);
-
-		while (SQL_SUCCEEDED(retcode = SQLFetch(stmt))) {
-			if (table_name_indicator == SQL_NULL_DATA) {
-				continue;
+		idx_t loaded_count = 0;
+		for (const auto &item : discovered) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
 			}
-			string table_type;
-			if (table_type_indicator != SQL_NULL_DATA) {
-				table_type = StringUtil::Upper(string((char *)table_type_buffer));
-			}
-			if (!table_type.empty() && table_type != "TABLE" && table_type != "BASE TABLE" && table_type != "VIEW") {
-				continue;
-			}
-			if (load_table_entry(string((char *)table_name_buffer), table_type == "VIEW")) {
+			if (load_table_entry(item.first, item.second)) {
 				loaded_count++;
 			}
 		}
-		cleanup();
 		return loaded_count;
 	};
 
@@ -256,6 +322,9 @@ string GetTableInfoQuery(const string &schema_name, const string &table_name) {
 
 unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODBCSchemaEntry &schema,
                                                      const string &table_name, bool is_view) {
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 	auto &transaction = ODBCTransaction::Get(context, schema.ParentCatalog());
 	const auto &schema_name = schema.name.GetIdentifierName();
 	auto columns_query = StringUtil::Replace(
@@ -267,6 +336,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 	    TO_CHAR(DATA_SCALE)
 	FROM ALL_TAB_COLUMNS
 	WHERE OWNER = ${SCHEMA_NAME}
+	  AND COLUMN_ID IS NOT NULL
 	  AND TABLE_NAME = ${TABLE_NAME}
 	ORDER BY COLUMN_ID
 	)",
@@ -276,7 +346,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 		auto columns = transaction.Query(columns_query);
 		auto table_info = make_uniq<ODBCTableInfo>(schema, table_name, is_view);
 		ODBCTypeConfig type_config(context);
-		while (columns->Next()) {
+		while (columns->Next(&context)) {
 			auto remote_column_name = columns->GetString(0);
 			auto column_name = NormalizeObjectName(remote_column_name);
 			if (column_name.empty()) {
@@ -291,11 +361,22 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 			                        ODBCTypes::TypeToLogicalType(type_config, type_info));
 			table_info->create_info->columns.AddColumn(std::move(column));
 			table_info->remote_column_names.push_back(std::move(remote_column_name));
+			table_info->source_column_types.push_back(std::move(type_info.type_name));
 		}
 		if (!table_info->remote_column_names.empty()) {
 			return table_info;
 		}
+	} catch (const InterruptException &) {
+		throw;
+	} catch (const Exception &ex) {
+		if (ErrorData(ex).Type() == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+			throw;
+		}
+		// Fall back to probe query when ALL_TAB_COLUMNS is unavailable or empty (e.g. synonyms).
 	} catch (...) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		// Fall back to probe query when ALL_TAB_COLUMNS is unavailable or empty (e.g. synonyms).
 	}
 
@@ -312,6 +393,7 @@ unique_ptr<ODBCTableInfo> ODBCTableSet::GetTableInfo(ClientContext &context, ODB
 		ColumnDefinition column(Identifier(std::move(column_name)), field.duckdb_type);
 		table_info->create_info->columns.AddColumn(std::move(column));
 		table_info->remote_column_names.push_back(std::move(remote_column_name));
+		table_info->source_column_types.emplace_back();
 	}
 	return table_info;
 }

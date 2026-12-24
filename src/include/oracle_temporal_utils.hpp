@@ -24,7 +24,8 @@ static constexpr const char *ORACLE_SESSION_TEMPORAL_SQL =
     "ALTER SESSION SET TIME_ZONE = '+00:00' NLS_CALENDAR = 'GREGORIAN' "
     "NLS_TIMESTAMP_TZ_FORMAT = 'SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM' "
     "NLS_TIMESTAMP_FORMAT = 'SYYYY-MM-DD HH24:MI:SS.FF6' "
-    "NLS_DATE_FORMAT = 'SYYYY-MM-DD HH24:MI:SS'";
+    "NLS_DATE_FORMAT = 'SYYYY-MM-DD HH24:MI:SS' "
+    "NLS_COMP = 'BINARY' NLS_SORT = 'BINARY'";
 
 inline bool IsAllowedOracleSessionTimeZone(const string &raw) {
 	string normalized = raw;

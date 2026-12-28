@@ -89,8 +89,12 @@ static bool CanPushAllOracleFilters(LogicalGet &get, const ODBCBindData &bind_da
 		return true;
 	}
 	const auto &filter_names = bind_data.remote_names.empty() ? bind_data.names : bind_data.remote_names;
+	const auto &col_ids = get.GetColumnIds();
 	for (const auto &entry : get.table_filters.filters) {
-		auto table_col_idx = entry.first;
+		if (entry.first >= col_ids.size() || col_ids[entry.first].IsRowIdColumn()) {
+			return false;
+		}
+		auto table_col_idx = col_ids[entry.first].GetPrimaryIndex();
 		if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID || table_col_idx >= filter_names.size()) {
 			return false;
 		}

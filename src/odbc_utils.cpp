@@ -1,6 +1,7 @@
 #include "guarded_odbc_source_error.hpp"
 #include "odbc_utils.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -585,6 +586,22 @@ bool ODBCUtils::TryTransformConstant(const Value &val, string &out) {
 		out = "NULL";
 		return true;
 	}
+	if (val.type().id() == LogicalTypeId::FLOAT) {
+		if (!std::isfinite(FloatValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
+		return true;
+	}
+	if (val.type().id() == LogicalTypeId::DOUBLE) {
+		if (!std::isfinite(DoubleValue::Get(val))) {
+			out.clear();
+			return false;
+		}
+		out = val.ToSQLString();
+		return true;
+	}
 	if (val.type().IsNumeric()) {
 		out = val.ToSQLString();
 		return true;
@@ -653,6 +670,10 @@ bool ODBCUtils::TryTransformConstant(const Value &val, string &out) {
 		      WriteLiteral(FormatOracleTimestampTZSYYYY(ora_year, month, day, hour, minute, second, micros)) +
 		      ", 'SYYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM')";
 		return true;
+	}
+	if (val.type().id() == LogicalTypeId::VARCHAR && StringValue::Get(val).empty()) {
+		out.clear();
+		return false;
 	}
 	out = val.DefaultCastAs(LogicalType::VARCHAR).ToSQLString();
 	return true;

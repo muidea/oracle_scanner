@@ -262,12 +262,14 @@ public:
 		case 1722:
 			error = "22P02";
 			break;
-		case 1830:
 		case 1839:
-		case 1840:
 		case 1841:
 		case 1843:
 		case 1847:
+			error = "22008";
+			break;
+		case 1830:
+		case 1840:
 		case 1858:
 		case 1861:
 		case 1873:
@@ -793,6 +795,27 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	if (s.Scalar("SELECT TO_CHAR(COUNT(*)) FROM " + mview_logs_view + " WHERE LOG_OWNER=" + owner +
 	             " AND MASTER=" + table) != "0")
 		Reject();
+	stage = "source_references";
+	set_view(constraints_view.c_str());
+	auto parent_keys =
+	    s.Rows("SELECT CONSTRAINT_NAME FROM " + constraints_view + " WHERE " + filter +
+	           " AND CONSTRAINT_TYPE IN('P','U') ORDER BY CONSTRAINT_NAME");
+	if (parent_keys.size() > 1024)
+		Reject();
+	vector<vector<string>> incoming_fks;
+	for (auto &key : parent_keys) {
+		auto refs = s.Rows(
+		    "SELECT OWNER,TABLE_NAME,CONSTRAINT_NAME,DEFERRABLE,DEFERRED,STATUS,VALIDATED,"
+		    "COALESCE(DELETE_RULE,'-'),TO_CHAR(LAST_CHANGE,'YYYYMMDDHH24MISS') FROM " +
+		    constraints_view + " WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" + owner + " AND R_CONSTRAINT_NAME=" +
+		    Literal(key[0]) + " ORDER BY OWNER,TABLE_NAME,CONSTRAINT_NAME");
+		for (auto &ref : refs) {
+			if (ref[3] != "NOT DEFERRABLE" || ref[4] != "IMMEDIATE" || ref[5] != "ENABLED" || ref[6] != "VALIDATED" ||
+			    ref[7] != "NO ACTION")
+				Reject();
+			incoming_fks.push_back(std::move(ref));
+		}
+	}
 
 	stage = "source_columns";
 	set_view(tab_cols_view.c_str());
@@ -886,26 +909,31 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	if (has_search_condition_vc) {
 		constraints = s.Rows(
 		    "SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,DEFERRABLE,DEFERRED,STATUS,VALIDATED,COALESCE(SEARCH_CONDITION_VC,"
-		    "' '),TO_CHAR(LAST_CHANGE,'YYYYMMDDHH24MISS') FROM " +
+		    "' '),TO_CHAR(LAST_CHANGE,'YYYYMMDDHH24MISS'),COALESCE(DELETE_RULE,'-') FROM " +
 		    constraints_view + " WHERE " +
 		    filter + " ORDER BY CONSTRAINT_NAME");
 	} else {
 		auto raw_constraints = s.RowsAllowNull(
 		    "SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,DEFERRABLE,DEFERRED,STATUS,VALIDATED,TO_CHAR(LAST_CHANGE,"
-		    "'YYYYMMDDHH24MISS'),SEARCH_CONDITION FROM " +
+		    "'YYYYMMDDHH24MISS'),COALESCE(DELETE_RULE,'-'),SEARCH_CONDITION FROM " +
 		    constraints_view + " WHERE " +
 		    filter + " ORDER BY CONSTRAINT_NAME");
 		for (auto &row : raw_constraints) {
-			if (row.size() != 8)
+			if (row.size() != 9)
 				Reject();
-			constraints.push_back({row[0], row[1], row[2], row[3], row[4], row[5], row[7].empty() ? " " : row[7], row[6]});
+			constraints.push_back(
+			    {row[0], row[1], row[2], row[3], row[4], row[5], row[8].empty() ? " " : row[8], row[6], row[7]});
 		}
 	}
 	for (auto &c : constraints) {
 		if (c[2] != "NOT DEFERRABLE" || c[3] != "IMMEDIATE" || c[4] != "ENABLED" || c[5] != "VALIDATED")
 			Reject();
-		if (c[1] != "P" && c[1] != "U" && c[1] != "R" && c[1] != "C")
+		if (c[1] == "R") {
+			if (c[8] != "NO ACTION")
+				Reject();
+		} else if (c[1] != "P" && c[1] != "U" && c[1] != "C") {
 			Reject();
+		}
 	}
 	stage = "source_indexes";
 	set_view(indexes_view.c_str());
@@ -1012,7 +1040,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	auto conscols =
 	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,COALESCE(TO_CHAR(POSITION),'0') FROM " + cons_columns_view +
 	           " WHERE " +
-	           filter + " ORDER BY CONSTRAINT_NAME,POSITION");
+	           filter + " ORDER BY CONSTRAINT_NAME,POSITION,COLUMN_NAME");
 	string single_pk_column_name;
 	for (auto &con : constraints) {
 		if (con[1] != "P")
@@ -1031,8 +1059,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	auto identity = s.Rows(string("SELECT SYS_CONTEXT('USERENV','DB_UNIQUE_NAME'),SYS_CONTEXT('USERENV','SERVICE_NAME'),") +
 	                       (has_con_id ? "SYS_CONTEXT('USERENV','CON_ID')" : "'0'") + " FROM DUAL");
 	auto revision = string(use_all_views ? "ALL:" : "DBA:") + JSONRows(identity) + JSONRows(objects) + JSONRows(cols) +
-	                JSONRows(constraints) + JSONRows(indexes) + JSONRows(keys) + JSONRows(expr_rows) +
-	                JSONRows(conscols) + JSONRows(identity_cols);
+	                JSONRows(constraints) + JSONRows(incoming_fks) + JSONRows(indexes) + JSONRows(keys) +
+	                JSONRows(expr_rows) + JSONRows(conscols) + JSONRows(identity_cols);
 	string out = "{\"database\":" + JSON(identity[0][1]) + ",\"schema\":" + JSON(d.schema) +
 	             ",\"table\":" + JSON(d.table) + ",\"object_id\":" + JSON(objects[0][0]) +
 	             ",\"revision\":" + JSON(revision) + ",\"columns\":[";

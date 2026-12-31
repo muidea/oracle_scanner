@@ -131,7 +131,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 
 		try {
-			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline);
+			ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline, "source_execute");
 			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 				MarkBroken();
 			}
@@ -165,7 +165,8 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// process-wide SIGALRM on Unix. Use ODBCStatementCancelGuard instead so
 	// both timeout_seconds and ClientContext::IsInterrupted() cancel safely via
 	// SQLCancelHandle.
-	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline);
+	ODBCStatementCancelGuard cancel_guard(context, stmt, has_deadline, deadline,
+	                                      params.empty() ? "source_execute" : "source_prepare");
 	if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 		MarkBroken();
 	}
@@ -205,6 +206,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			affected_rows = -1;
 		}
 		SQLSMALLINT num_cols = 0;
+		cancel_guard.SetStage("source_num_result_cols");
 		SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 		if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 			affected_rows = -1;
@@ -253,6 +255,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	}
 
 	{
+		cancel_guard.SetStage("source_execute");
 		ODBCExecuteTimer timer(metrics ? &metrics->execute_us : nullptr);
 		if (metrics)
 			metrics->execute_calls++;
@@ -284,6 +287,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// - DML queries (INSERT, UPDATE, DELETE) return >= 0
 	// But some ODBC drivers might return 0 for SELECT queries, so we need to check column count
 	SQLSMALLINT num_cols = 0;
+	cancel_guard.SetStage("source_num_result_cols");
 	SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 	if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 		// This is a SELECT query, force affected_rows to -1
@@ -448,15 +452,40 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 	// Get number of result columns
 	SQLSMALLINT num_cols = 0;
-	retcode = SQLNumResultCols(hstmt, &num_cols);
-	if (!SQL_SUCCEEDED(retcode)) {
-		num_cols = 0;
-	}
-
-	// For SELECT queries, affected_rows will be -1, but we still need to process the result set
-	if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
-		// Try to get column count again - some drivers might not set it immediately
+	try {
+		if ((context && context->IsInterrupted()) || (has_deadline && std::chrono::steady_clock::now() >= deadline)) {
+			MarkBroken();
+		}
+		ODBCStatementCancelGuard cancel_guard(context, hstmt, has_deadline, deadline, "source_num_result_cols");
+		if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+			MarkBroken();
+		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
 		retcode = SQLNumResultCols(hstmt, &num_cols);
+		if (!SQL_SUCCEEDED(retcode)) {
+			num_cols = 0;
+		}
+		if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+			MarkBroken();
+		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
+
+		// For SELECT queries, affected_rows will be -1, but we still need to process the result set
+		if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
+			// Try to get column count again - some drivers might not set it immediately
+			retcode = SQLNumResultCols(hstmt, &num_cols);
+		}
+		if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+			MarkBroken();
+		}
+		cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
+	} catch (const std::exception &) {
+		// cancel_guard has already drained before freeing the statement handle.
+		if (hstmt != SQL_NULL_HSTMT) {
+			SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
+		}
+		ReleaseConnection();
+		throw;
 	}
 
 	auto materialize_started = metrics ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -566,7 +595,7 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 		{
 			// Ensure cancel_guard drains any in-flight SQLCancelHandle before
 			// statement.reset() frees the ODBC statement handle.
-			ODBCStatementCancelGuard cancel_guard(context, statement.get(), has_deadline, deadline);
+			ODBCStatementCancelGuard cancel_guard(context, statement.get(), has_deadline, deadline, "source_prepare");
 			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 				MarkBroken();
 			}
@@ -585,10 +614,16 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 			}
 			cancel_guard.ThrowIfInterruptedOrTimedOut("source_prepare");
 			SQLSMALLINT num_cols = 0;
+			cancel_guard.SetStage("source_num_result_cols");
 			retcode = SQLNumResultCols(statement.get(), &num_cols);
+			if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
+				MarkBroken();
+			}
+			cancel_guard.ThrowIfInterruptedOrTimedOut("source_num_result_cols");
 			if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
 				fallback_zero_row = true;
 			} else {
+				cancel_guard.SetStage("source_describe");
 				for (SQLSMALLINT i = 0; i < num_cols; i++) {
 					if (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut()) {
 						MarkBroken();

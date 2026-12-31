@@ -135,8 +135,12 @@ size_t ODBCField::ValueBufferSize() const {
 }
 
 static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, const ODBCTypeConfig &type_config,
-                                    SQLHDBC source_connection) {
+                                    SQLHDBC source_connection,
+                                    const ODBCStatementCancelGuard *cancel_guard = nullptr) {
 	vector<ODBCField> fields;
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterruptedOrTimedOut("source_describe");
+	}
 	SQLSMALLINT num_cols;
 	SQLRETURN retcode = SQLNumResultCols(stmt, &num_cols);
 
@@ -149,6 +153,9 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 
 	fields.reserve(num_cols);
 	for (SQLSMALLINT i = 0; i < num_cols; i++) {
+		if (cancel_guard) {
+			cancel_guard->ThrowIfInterruptedOrTimedOut("source_describe");
+		}
 		vector<SQLWCHAR> col_name(256);
 		SQLCHAR type_name_buffer[256] = {};
 		SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0;
@@ -304,7 +311,8 @@ static size_t UnboundLeadingDirtyBytes(const vector<char> &buffer) {
 }
 
 static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const string &query, ODBCQueryMetrics *metrics,
-                            SQLHDBC source_connection, vector<char> &buffer, size_t &dirty) {
+                            SQLHDBC source_connection, vector<char> &buffer, size_t &dirty,
+                            const ODBCStatementCancelGuard *cancel_guard = nullptr) {
 	static constexpr size_t CHUNK_SIZE = 8192;
 	static constexpr size_t MAX_VALUE_SIZE = MAX_BIND_BUFFER_SIZE * 16;
 	if (buffer.size() != CHUNK_SIZE) {
@@ -312,6 +320,9 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 		dirty = 0;
 	}
 	for (idx_t i = 0; i < fields.size(); i++) {
+		if (cancel_guard) {
+			cancel_guard->ThrowIfInterruptedOrTimedOut("source_fetch");
+		}
 		auto &field = fields[i];
 		if (field.column_bound) {
 			continue;
@@ -334,6 +345,9 @@ static void ReadUnboundData(vector<ODBCField> &fields, SQLHSTMT stmt, const stri
 			continue;
 		}
 		while (true) {
+			if (cancel_guard) {
+				cancel_guard->ThrowIfInterruptedOrTimedOut("source_fetch");
+			}
 			if (dirty > 0) {
 				memset(buffer.data(), 0, MinValue<size_t>(dirty, buffer.size()));
 				dirty = 0;
@@ -409,7 +423,8 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
     : query(query_p), stmt(std::move(stmt_p)), type_config(std::move(type_config_p)), affected_rows(affected_rows_p),
       connection(std::move(connection_p)),
       metrics(streaming_p == ODBCResultStreaming::FORCE_MATERIALIZATION ? metrics_p : nullptr),
-      is_streaming(streaming_p == ODBCResultStreaming::ALLOW_STREAMING) {
+      is_streaming(streaming_p == ODBCResultStreaming::ALLOW_STREAMING), has_deadline(has_deadline_p),
+      deadline(deadline_p) {
 
 	if (!stmt) {
 		throw InternalException("ODBCResult: Statement handle is null for query \"%s\"\n", query_p.c_str());
@@ -427,11 +442,15 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 
 	try {
 		{
-			ODBCStatementCancelGuard cancel_guard(context_p, stmt.get(), has_deadline_p, deadline_p);
+			if (connection && ((context_p && context_p->IsInterrupted()) ||
+			                   (has_deadline_p && std::chrono::steady_clock::now() >= deadline_p))) {
+				connection->MarkBroken();
+			}
+			ODBCStatementCancelGuard cancel_guard(context_p, stmt.get(), has_deadline_p, deadline_p, "source_describe");
 			try {
 				cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
-				this->fields =
-				    ReadFields(query, stmt.get(), type_config, connection ? connection->GetConn() : SQL_NULL_HDBC);
+				this->fields = ReadFields(query, stmt.get(), type_config,
+				                          connection ? connection->GetConn() : SQL_NULL_HDBC, &cancel_guard);
 
 				if (fields.empty()) {
 					SQLSMALLINT num_cols;
@@ -439,7 +458,7 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 					cancel_guard.ThrowIfInterruptedOrTimedOut("source_describe");
 					if (SQL_SUCCEEDED(retcode) && num_cols > 0) {
 						this->fields = ReadFields(query, stmt.get(), type_config,
-						                          connection ? connection->GetConn() : SQL_NULL_HDBC);
+						                          connection ? connection->GetConn() : SQL_NULL_HDBC, &cancel_guard);
 					}
 				}
 
@@ -463,11 +482,15 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 					this->data_chunk.Initialize(Allocator::DefaultAllocator(), ltypes);
 
 					if (!is_streaming) {
+						cancel_guard.SetStage("source_fetch");
 						cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
 						ReadAllData(cancel_guard);
 					}
 				}
 			} catch (...) {
+				if (connection && (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut())) {
+					connection->MarkBroken();
+				}
 				cancel_guard.ThrowIfInterrupted();
 				throw;
 			}
@@ -503,6 +526,7 @@ void ODBCResult::ReadAllData(ODBCStatementCancelGuard &cancel_guard) {
 		return;
 	}
 
+	cancel_guard.SetStage("source_fetch");
 	try {
 		// 循环读取所有数据，直到没有更多行
 		while (true) {
@@ -514,7 +538,8 @@ void ODBCResult::ReadAllData(ODBCStatementCancelGuard &cancel_guard) {
 
 			idx_t r = 0;
 			for (; r < STANDARD_VECTOR_SIZE; r++) {
-				if (!FetchNext()) {
+				cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+				if (!FetchNext(&cancel_guard)) {
 					cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
 					break;
 				}
@@ -658,10 +683,15 @@ DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 
 		idx_t r = 0;
 		{
-			ODBCStatementCancelGuard cancel_guard(context, stmt.get(), 0);
+			if (connection && ((context && context->IsInterrupted()) ||
+			                   (has_deadline && std::chrono::steady_clock::now() >= deadline))) {
+				connection->MarkBroken();
+			}
+			ODBCStatementCancelGuard cancel_guard(context, stmt.get(), has_deadline, deadline, "source_fetch");
 			try {
 				for (; r < STANDARD_VECTOR_SIZE; r++) {
-					if (!FetchNext()) {
+					cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
+					if (!FetchNext(&cancel_guard)) {
 						cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
 						stream_exhausted = true;
 						break;
@@ -670,6 +700,9 @@ DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 				}
 				cancel_guard.ThrowIfInterruptedOrTimedOut("source_fetch");
 			} catch (...) {
+				if (connection && (cancel_guard.WasInterrupted() || cancel_guard.WasTimedOut())) {
+					connection->MarkBroken();
+				}
 				cancel_guard.ThrowIfInterrupted();
 				throw;
 			}
@@ -700,9 +733,12 @@ DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 	return data_chunk;
 }
 
-bool ODBCResult::FetchNext() {
+bool ODBCResult::FetchNext(const ODBCStatementCancelGuard *cancel_guard) {
 	if (fields.empty()) {
 		return false;
+	}
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterruptedOrTimedOut("source_fetch");
 	}
 
 	for (auto &f : fields) {
@@ -719,6 +755,9 @@ bool ODBCResult::FetchNext() {
 			        .count(),
 			    retcode);
 	}
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterruptedOrTimedOut("source_fetch");
+	}
 
 	if (retcode == SQL_ERROR) {
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
@@ -730,7 +769,7 @@ bool ODBCResult::FetchNext() {
 	}
 
 	ReadUnboundData(fields, stmt.get(), query, metrics, connection ? connection->GetConn() : SQL_NULL_HDBC,
-	                unbound_read_buffer, unbound_read_dirty);
+	                unbound_read_buffer, unbound_read_dirty, cancel_guard);
 	HandleTruncatedData();
 
 	for (size_t i = 0; i < fields.size(); i++) {

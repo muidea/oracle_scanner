@@ -638,7 +638,7 @@ void ODBCConnection::DescribeQuery(const string &query, uint32_t timeout_seconds
 	}
 	if (fallback_zero_row) {
 		auto stripped = StripTrailingSemicolonsOracle(query);
-		auto desc_sql = "SELECT * FROM (" + stripped + ") __fqe_desc WHERE 1=0";
+		auto desc_sql = "SELECT * FROM (" + stripped + ") fqe_desc WHERE 1=0";
 		auto res = timeout_seconds > 0
 		               ? QueryWithTimeout(desc_sql, ODBCResultStreaming::FORCE_MATERIALIZATION, timeout_seconds,
 		                                  nullptr, context)
